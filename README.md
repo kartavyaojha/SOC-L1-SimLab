@@ -2,6 +2,18 @@
 
 > _From learners, for learners. Practice real Tier 1 alert triage, SIEM log pivoting, PowerShell/email artifact decoding, multi-stage campaign correlation, and graded escalation notes without answer spoilers._
 
+![SOC-L1 SimLab v3.0 Banner](assets/social-preview.png)
+
+## Screenshots
+
+| Alert Queue | Investigation Workbench |
+| :---: | :---: |
+| ![Alert Queue](assets/screenshots/alert-queue.png) | ![Investigation Workbench](assets/screenshots/investigation-workbench.png) |
+
+| SIEM Log Explorer | Scenario Studio |
+| :---: | :---: |
+| ![SIEM Log Explorer](assets/screenshots/log-explorer.png) | ![Scenario Studio](assets/screenshots/scenario-studio.png) |
+
 ## Quick Start
 
 ```bash
