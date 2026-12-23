@@ -25,13 +25,24 @@ DOMAIN_RE = re.compile(r"\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|dom|exam
 URL_RE = re.compile(r"(hxxps?://[^\s\"']+|https?://[^\s\"']+)", re.IGNORECASE)
 CVE_RE = re.compile(r"(CVE-\d{4}-\d{4,7})", re.IGNORECASE)
 CHG_RE = re.compile(r"(CHG-\d{4}-\d+)", re.IGNORECASE)
+ENCODED_CMD_RE = re.compile(r"-EncodedCommand\s+([A-Za-z0-9+/=]{16,})", re.IGNORECASE)
+
+# RFC 5737 documentation/TEST-NET ranges represent realistic EXTERNAL IPs in training labs.
+# Python's ipaddress.is_private returns True for them, so exclude them explicitly.
+_RFC1918_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+)
 
 
 def _is_private_ip(ip_str: str) -> bool:
     try:
-        return ipaddress.ip_address(ip_str).is_private
+        addr = ipaddress.ip_address(ip_str.strip())
     except ValueError:
         return False
+    return any(addr in net for net in _RFC1918_NETS)
 
 
 def _deterministic_sha256(seed_text: str) -> str:
@@ -379,10 +390,44 @@ def _build_timeline(alert: dict[str, Any]) -> list[TimelineEvent]:
     ]
 
 
+def _build_email_headers(alert: dict[str, Any]) -> str:
+    if str(alert.get("event_type") or "") != "Phishing Email":
+        return ""
+    is_fp = bool(alert.get("is_false_positive"))
+    raw = str(alert.get("raw_log") or "")
+    recipient = str(alert.get("username") or "user")
+    ts = str(alert.get("timestamp") or "2025-08-01 10:39")
+    src_ip = str(alert.get("source_ip") or "198.51.100.77")
+
+    if is_fp:
+        return "\n".join([
+            f"Delivered-To: {recipient}@acme-corp.com",
+            f"Received: from mail.secweekly.example ({src_ip}) by mx.acme-corp.com; {ts} +0000",
+            "From: Security Weekly <newsletter@secweekly.example>",
+            "Return-Path: <bounces@secweekly.example>",
+            "Reply-To: newsletter@secweekly.example",
+            "Subject: Urgent Invoice Compliance Digest - August Edition",
+            "Authentication-Results: mx.acme-corp.com; spf=pass (sender IP authorized); dkim=pass header.d=secweekly.example; dmarc=pass action=none header.from=secweekly.example",
+        ])
+
+    domain_m = DOMAIN_RE.search(raw)
+    bad_domain = domain_m.group(1) if domain_m else "strangedomain.com"
+    return "\n".join([
+        f"Delivered-To: {recipient}@acme-corp.com",
+        f"Received: from vps-relay-44.{bad_domain} ({src_ip}) by mx.acme-corp.com; {ts} +0000",
+        'From: "Acme Billing Desk" <billing@acme-corp.com>',
+        f"Return-Path: <bounce@{bad_domain}>",
+        f"Reply-To: accounts@{bad_domain}",
+        "Subject: Action Required: Overdue Invoice #88412",
+        f"Authentication-Results: mx.acme-corp.com; spf=fail (domain of {bad_domain} does not designate {src_ip}); dkim=none; dmarc=fail action=none header.from=acme-corp.com",
+    ])
+
+
 def build_investigation_workbench(alert: dict[str, Any]) -> InvestigationWorkbench:
     """Build full multi-panel investigation evidence for an alert without answer spoilers."""
     title, tree, artifacts = _build_forensics(alert)
     observables = _extract_observables(alert, artifacts)
+    enc_m = ENCODED_CMD_RE.search(str(alert.get("raw_log") or ""))
     return InvestigationWorkbench(
         forensics_title=title,
         process_tree=tree,
@@ -392,11 +437,18 @@ def build_investigation_workbench(alert: dict[str, Any]) -> InvestigationWorkben
         identity_context=_infer_identity_context(alert),
         change_context=_infer_change_context(alert),
         timeline=_build_timeline(alert),
+        encoded_command=enc_m.group(1) if enc_m else "",
+        raw_email_headers=_build_email_headers(alert),
     )
 
 
+def _seeded_int(seed: str, low: int, high: int) -> int:
+    digest = hashlib.sha256(seed.encode("utf-8")).digest()
+    return low + (int.from_bytes(digest[:4], "big") % (high - low + 1))
+
+
 def lookup_ioc_report(alert: dict[str, Any], ioc_id: str) -> ThreatIntelReport | None:
-    """Simulate a VirusTotal / AbuseIPDB / CMDB threat-intel lookup for an alert's observable."""
+    """Simulate realistic, varied Threat Intel lookups (including gray-area scores)."""
     workbench = build_investigation_workbench(alert)
     target = next((o for o in workbench.observables if o.id == ioc_id), None)
     if not target:
@@ -404,36 +456,55 @@ def lookup_ioc_report(alert: dict[str, Any], ioc_id: str) -> ThreatIntelReport |
 
     is_fp = bool(alert.get("is_false_positive"))
     raw_low = f"{alert.get('raw_log', '')} {alert.get('description', '')}".lower()
+    seed = f"{target.ioc_type}:{target.value}:{alert.get('id')}"
 
     if target.ioc_type == "hash":
         if is_fp:
+            # Realistic gray-area: some unsigned dev binaries trigger 1-2 heuristic engines!
+            hits = _seeded_int(seed, 0, 2) if "target/debug" in raw_low else 0
             return ThreatIntelReport(
                 ioc_id=target.id,
                 ioc_type=target.ioc_type,
                 value=target.value,
                 provider="VirusTotal File Intel (Simulated)",
-                verdict_badge="0 / 72 Engines",
-                confidence_score="0% Malicious",
-                summary="No AV/EDR vendor engines flag this SHA-256 hash. Matches local developer or signed internal build artifact.",
+                verdict_badge=f"{hits} / 72 Engines",
+                confidence_score="Unverified / Low Risk" if hits else "0% Detections",
+                summary=(
+                    f"{hits} generic ML heuristic flag(s) detected on an unsigned local build — verify parent process and workspace path."
+                    if hits
+                    else "No AV/EDR vendor engines flag this SHA-256 hash. Verify signer and execution context before closing."
+                ),
                 details={
-                    "Detections": "0 / 72 security vendors",
+                    "Detections": f"{hits} / 72 security vendors",
                     "File Reputation": "Unknown / Unlisted Local Build",
-                    "Behavioral Sandbox": "No persistence or C2 beacons observed",
+                    "Sandbox Activity": "No persistence or outbound C2 beacons observed",
+                    "First Seen": f"{_seeded_int(seed + ':age', 1, 9)} hours ago",
                 },
             )
+        # Varied real-world scores across malicious hashes (no single constant giveaway)
+        hits = _seeded_int(seed, 28, 63)
+        families = (
+            "Trojan.GenericKD / Loader",
+            "HackTool.Win64/CredentialDumper",
+            "Trojan.PS.Downloader",
+            "Ransom.Generic.Lock",
+            "Backdoor.PHP.WebShell",
+        )
+        family = families[_seeded_int(seed + ":fam", 0, len(families) - 1)]
+        conf = _seeded_int(seed + ":conf", 74, 96)
         return ThreatIntelReport(
             ioc_id=target.id,
             ioc_type=target.ioc_type,
             value=target.value,
             provider="VirusTotal File Intel (Simulated)",
-            verdict_badge="47 / 72 Engines",
-            confidence_score="94% High Risk",
-            summary="Multiple Tier-1 EDR/AV vendors classify this binary hash with Trojan/Dropper or Credential-Access signatures.",
+            verdict_badge=f"{hits} / 72 Engines",
+            confidence_score=f"{conf}% Risk Score",
+            summary="Multiple EDR/AV engines report malicious classifications matching loader, credential access, or persistence behaviors.",
             details={
-                "Detections": "47 / 72 security vendors",
-                "Family Label": "Trojan.GenericKD / Dropper",
-                "First Submission": "2 days ago",
-                "Sandbox Indicators": "Registry Run key write + outbound socket attempt",
+                "Detections": f"{hits} / 72 security vendors",
+                "Family Label": family,
+                "First Submission": f"{_seeded_int(seed + ':sub', 1, 19)} days ago",
+                "Sandbox Indicators": "Suspicious child process / outbound socket / handle access",
             },
         )
 
@@ -443,30 +514,30 @@ def lookup_ioc_report(alert: dict[str, Any], ioc_id: str) -> ThreatIntelReport |
             ioc_type=target.ioc_type,
             value=target.value,
             provider="Endpoint Artifact Analyzer",
-            verdict_badge="Developer Workspace" if (is_fp and "target/debug" in target.value) else ("User Downloads / Temp" if "downloads" in target.value.lower() else "Observed Path"),
+            verdict_badge="Developer Workspace" if "target/debug" in target.value else ("Temp / Downloads / Webroot" if any(k in target.value.lower() for k in ("downloads", "temp", "/var/www")) else "Observed Path"),
             confidence_score="Contextual",
             summary=f"Artifact path observed on {alert.get('asset') or 'host'}: {target.value}",
             details={
                 "Path": target.value,
-                "Directory Risk": "Low (Cargo build folder)" if "target/debug" in target.value else ("Elevated (User Downloads / Webroot)" if any(k in target.value.lower() for k in ("downloads", "/var/www")) else "Standard"),
+                "Directory Risk": "Low (Cargo build folder)" if "target/debug" in target.value else ("Elevated (Writable drop/webroot path)" if any(k in target.value.lower() for k in ("downloads", "temp", "/var/www")) else "Standard"),
             },
         )
 
     if target.ioc_type == "ip":
         if _is_private_ip(target.value):
-            if target.value == str(alert.get("source_ip")) and is_fp and any(k in raw_low for k in ("nessus", "scanner", "monitoring tool")):
+            if target.value == str(alert.get("source_ip")) and is_fp and any(k in raw_low for k in ("nessus", "scanner", "10.10.11.15", "10.0.4.22")):
                 return ThreatIntelReport(
                     ioc_id=target.id,
                     ioc_type=target.ioc_type,
                     value=target.value,
                     provider="Internal IPAM & Scanner Registry",
                     verdict_badge="Authorized Internal Scanner",
-                    confidence_score="0% Abuse (Internal)",
-                    summary="Registered internal SecOps / Network Monitoring infrastructure IP.",
+                    confidence_score="Internal Infrastructure",
+                    summary="Registered internal SecOps / Network Monitoring infrastructure IP. Confirm CHG window matches alert timestamp.",
                     details={
                         "Subnet": "RFC1918 Internal Management",
                         "Registry": "Authorized Vulnerability / NMS Scanner",
-                        "External AbuseIPDB": "N/A (Private IP)",
+                        "AbuseIPDB": "N/A (Private RFC1918)",
                     },
                 )
             return ThreatIntelReport(
@@ -476,42 +547,56 @@ def lookup_ioc_report(alert: dict[str, Any], ioc_id: str) -> ThreatIntelReport |
                 provider="Internal IPAM Registry",
                 verdict_badge="Internal RFC1918",
                 confidence_score="Internal Host",
-                summary="Private RFC1918 corporate address. Correlate host/user behavior rather than external IP reputation.",
+                summary="Private RFC1918 corporate address. Internal hosts can be compromised or used for lateral movement — check related SIEM logs.",
                 details={
                     "Address Space": "Private RFC1918",
                     "Context": target.context,
-                    "Note": "Internal IPs can still participate in lateral movement or compromised-host activity.",
+                    "Guidance": "Correlate Windows Security 4624/4625 & Sysmon logs in Log Explorer.",
                 },
             )
 
-        # Public IP
+        # True Public / External IP (including RFC 5737 TEST-NET lab IPs!)
         if is_fp:
+            abuse = _seeded_int(seed, 0, 8)
             return ThreatIntelReport(
                 ioc_id=target.id,
                 ioc_type=target.ioc_type,
                 value=target.value,
                 provider="AbuseIPDB & Whois (Simulated)",
-                verdict_badge="0% Abuse Confidence",
-                confidence_score="Clean / Known Infra",
-                summary="Public IP belongs to documented corporate/scanner or trusted SaaS infrastructure with zero recent abuse reports.",
+                verdict_badge=f"{abuse}% Abuse Confidence",
+                confidence_score="Low Risk / Known Infra",
+                summary="External IP has minimal or zero abuse reports. Verify change ticket or sender authentication before closing.",
                 details={
-                    "Abuse Confidence": "0%",
-                    "ASN / Org": "Corporate / Approved Cloud Provider",
-                    "Recent Reports": "0 in last 90 days",
+                    "Abuse Confidence": f"{abuse}%",
+                    "ASN / Org": "Corporate / Approved Cloud Edge",
+                    "Recent Reports": f"{_seeded_int(seed + ':rep', 0, 2)} in last 90 days",
+                    "Country": "US / EU (Expected Peer)",
                 },
             )
+
+        # Varied external risk — includes a realistic gray-area band so students still correlate logs!
+        abuse = _seeded_int(seed, 42, 95)
+        reports = _seeded_int(seed + ":rep", 18, 284)
+        asns = (
+            "Unmanaged VPS Hosting (AS209xxx)",
+            "Bulletproof Cloud Proxy (AS49xxx)",
+            "Residential Proxy Exit Node",
+            "Regional Hosting Provider (Unverified)",
+        )
+        asn = asns[_seeded_int(seed + ":asn", 0, len(asns) - 1)]
         return ThreatIntelReport(
             ioc_id=target.id,
             ioc_type=target.ioc_type,
             value=target.value,
             provider="AbuseIPDB & Threat Intel (Simulated)",
-            verdict_badge="86% Abuse Confidence",
-            confidence_score="Suspicious External IP",
-            summary="External IP flagged in threat-intel feeds for scanning, credential attacks, or uncategorized VPS hosting.",
+            verdict_badge=f"{abuse}% Abuse Confidence",
+            confidence_score="High Risk External IP" if abuse >= 70 else "Moderate / Suspicious IP",
+            summary="External IP appears in community abuse feeds for scanning, credential stuffing, or uncategorized C2 staging.",
             details={
-                "Abuse Confidence": "86%",
-                "Total Reports": "142 reports (SSH/HTTP/C2)",
-                "ASN Type": "Unmanaged VPS / Hosting Provider",
+                "Abuse Confidence": f"{abuse}%",
+                "Total Reports": f"{reports} reports (last 90 days)",
+                "ASN Type": asn,
+                "Guidance": "Pivot in Log Explorer to check if other internal hosts communicated with this IP.",
             },
         )
 
@@ -523,25 +608,28 @@ def lookup_ioc_report(alert: dict[str, Any], ioc_id: str) -> ThreatIntelReport |
             value=target.value,
             provider="Domain & URL Reputation (Simulated)",
             verdict_badge="0 / 90 Vendors",
-            confidence_score="Benign / Verified",
-            summary="Domain has established history (>5 years) and passes SPF/DKIM/DMARC alignment.",
+            confidence_score="Established / Benign",
+            summary="Domain has long-standing reputation and passes SPF/DKIM/DMARC alignment checks.",
             details={
                 "Vendor Detections": "0 / 90",
-                "Category": "Technology / SaaS Newsletter",
-                "Domain Age": "6 years",
+                "Category": "Technology / Vendor Newsletter",
+                "Domain Age": f"{_seeded_int(seed + ':age', 4, 9)} years",
             },
         )
+
+    vendors = _seeded_int(seed, 6, 31)
+    age_days = _seeded_int(seed + ":age", 2, 26)
     return ThreatIntelReport(
         ioc_id=target.id,
         ioc_type=target.ioc_type,
         value=target.value,
         provider="Domain & URL Reputation (Simulated)",
-        verdict_badge="19 / 90 Vendors",
-        confidence_score="High Risk Domain",
-        summary="Newly registered or threat-intel-flagged domain associated with phishing or C2 staging.",
+        verdict_badge=f"{vendors} / 90 Vendors",
+        confidence_score="High Risk Domain" if vendors >= 14 else "Newly Registered / Suspicious",
+        summary="Domain is newly registered or flagged across phishing/C2 threat feeds.",
         details={
-            "Vendor Detections": "19 / 90 (Phishing / Malware / C2)",
-            "Domain Age": "4 days (Newly Registered)",
-            "DNS Record": "High-churn dynamic A/TXT records",
+            "Vendor Detections": f"{vendors} / 90 (Phishing / Malware / C2)",
+            "Domain Age": f"{age_days} days (Newly Registered)",
+            "DNS Record": "Dynamic A/TXT records with short TTL (60s)",
         },
     )

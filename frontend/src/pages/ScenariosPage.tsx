@@ -1,34 +1,48 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Check, Copy, FileUp, PlusCircle, Sparkles } from "lucide-react";
+import { Check, Copy, Download, FileUp, PlusCircle, Sparkles } from "lucide-react";
 import { api } from "../api/client";
 import type { AlertImportResult, Severity } from "../types/soc";
 
-const AI_PROMPT_TEMPLATE = `Act as a Senior SOC Lead & Purple Team Engineer. Generate an enterprise-grade SOC Level 1 triage training pack as a valid RFC-4180 CSV containing exactly 26 realistic security alerts: 20 True Positives (is_false_positive=false) and 6 subtle False Positives (is_false_positive=true), shuffled naturally—not grouped together.
+const SAMPLE_CSV_CONTENT = `timestamp,source_ip,destination_ip,username,event_type,severity,description,is_false_positive,asset,location,detection_tool,raw_log,mitre_id,mitre_tactic,rationale,campaign_id,campaign_name,campaign_stage
+2025-09-01 09:10,198.51.100.42,10.10.0.50,jordan.lee,Phishing Email,High,"Inbound billing notice triggered external domain alignment rule",false,fin-lt-11,Chicago,EmailGateway,"[2025-09-01 09:10] EmailGateway to=jordan.lee from=ap@acme-corp.com return_path=bounce@pay-verify-docs.example spf=fail dkim=none dmarc=fail url=hxxps://pay-verify-docs.example/login",T1566.002,Initial Access,"Stage 1: Spoofed invoice email failed SPF/DKIM/DMARC with mismatched Return-Path domain (pay-verify-docs.example).",CAMP-03,Invoice Redirect,1
+2025-09-01 09:16,198.51.100.42,10.0.4.18,jordan.lee,Malicious Script Execution,High,"Encoded PowerShell command invoked by Office child process",false,fin-lt-11,Chicago,Sysmon,"[2025-09-01 09:16] Sysmon EventID=1 parent=winword.exe cmd=powershell.exe -NoP -W Hidden -EncodedCommand SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAIABOAGUAdAAuAFcAZQBiAEMAbABpAGUAbgB0ACkALgBEAG8AdwBuAGwAbwBhAGQAUwB0AHIAaQBuAGcAKAAiAGgAdAB0AHAAOgAvAC8AcABhAHkALQB2AGUAcgBpAGYAeQAtAGQAbwBjAHMALgBlAHgAYQBtAHAAbABlAC8AcwAyAC4AcABzADEAIgApAA== user=jordan.lee host=fin-lt-11",T1059.001,Execution,"Stage 2: Decoded UTF-16LE PowerShell downloads s2.ps1 from pay-verify-docs.example shortly after the spoofed email.",CAMP-03,Invoice Redirect,2
+2025-09-01 10:05,10.0.4.22,10.0.2.15,it-scanner,Port Scan,Low,"Sequential TCP service sweep detected across internal server",true,app-srv-04,London,IDS,"[2025-09-01 10:05] IDS tcp_enum src=10.0.4.22 dst=10.0.2.15 host=app-srv-04 ref=CHG-2025-204",T1046,Discovery,"Authorized internal Nessus scanner (10.0.4.22) operating within approved change window CHG-2025-204.",,,"0"
+2025-09-01 10:42,203.0.113.67,10.10.2.20,,Exploit Attempt,Critical,"WAF triggered SQL syntax rule on customer billing API",false,billing-api-02,Virginia,WAF,"[2025-09-01 10:42] WAF POST /api/orders?id=1' UNION SELECT null,api_key FROM creds-- status=403 src=203.0.113.67 host=billing-api-02",T1190,Initial Access,"Targeted SQL injection attempt against production billing API; escalate to confirm no bypass requests succeeded.",,,"0"
+`;
 
-Use this exact header row:
-timestamp,source_ip,destination_ip,username,event_type,severity,description,is_false_positive,asset,location,detection_tool,raw_log,mitre_id,mitre_tactic,rationale
+const AI_PROMPT_TEMPLATE = `Act as a Senior SOC Lead & Purple Team Engineer. Generate an enterprise-grade SOC Level 1 triage training pack for SOC-L1 SimLab v3.0 as a valid RFC-4180 CSV containing 26 realistic security alerts:
+- 20 True Positives (is_false_positive=false)
+- 6 subtle False Positives (is_false_positive=true)
+- Include at least ONE linked multi-stage campaign (3–5 connected rows sharing the same campaign_id like CAMP-03, campaign_name, and sequential campaign_stage 1, 2, 3...)
+- Shuffle standalone alerts naturally—do NOT group all false positives together.
 
-Scenario Design Requirements (20 True Positives : 6 False Positives):
-1. True Positives (20 alerts): Cover diverse kill-chain stages—phishing with lookalike domains/attachments, brute-force followed by success, impossible-travel VPN/SSO logins, encoded PowerShell/bash download cradles, LSASS credential dumping, scheduled-task/web-shell persistence, lateral RDP/WinRM/SMB movement, DNS TXT tunneling or C2 beaconing, cloud IAM key exposure/anomalous AssumeRole, SQLi/CVE exploit attempts, and ransomware file encryption. Mix severities (Critical, High, Medium, Low)—do NOT make every true positive Critical.
-2. Subtle False Positives (6 alerts): Must look suspicious at first glance and require inspecting raw_log/context to rule out—e.g.:
-   - Authorized Nessus/Qualys scan from an internal scanner IP referencing an approved change ticket (CHG-xxxx)
-   - Base64 PowerShell or bash deployment run by a signed CI/CD service account (svc-jenkins / github-runner)
-   - Developer compiling/executing a local unsigned binary inside a build directory (cargo/go build)
-   - User experiencing 2-3 MFA failures from their normal corporate workstation & city before succeeding
-   - Fully authenticated marketing/vendor email (SPF=pass, DKIM=pass, DMARC=pass) caught by an overly strict keyword rule
-   - Authorized scheduled backup/sync job transferring expected volume to a known corporate storage IP
-3. Authentic Multi-Sensor Raw Logs: Write sensor-accurate raw_log lines tailored to each detection_tool (EDR, Sysmon, SIEM, WAF, IDS, Firewall, EmailGateway, DLP, VPN, DNSMonitor, CloudTrail)—include concrete observables like parent->child process trees (e.g., winword.exe -> cmd.exe -> powershell.exe -enc ...), file paths, hashes/ports, HTTP methods/status codes, DNS query counts, or auth failure/success sequences.
-4. Strict Anti-Spoiler Rule: NEVER mention "false positive", "benign", "legitimate", "true positive", "malicious", or "attack" in description or raw_log. Keep description neutral and factual so the analyst must investigate the telemetry. Only reveal the ground truth and reasoning inside rationale.
-5. Allowed event_type values (use these so SOP playbooks match): Brute-force, Malware Detected, Phishing Email, Suspicious Login, Data Exfiltration Attempt, Privilege Escalation, Ransomware Activity, Suspicious DNS Query, Unauthorized Access, Port Scan, Web Shell Detected, Malicious Script Execution, Failed MFA Attempt, Suspicious Process, Exploit Attempt, Credential Dumping Attempt.
+Use this exact 18-column header row:
+timestamp,source_ip,destination_ip,username,event_type,severity,description,is_false_positive,asset,location,detection_tool,raw_log,mitre_id,mitre_tactic,rationale,campaign_id,campaign_name,campaign_stage
+
+Scenario Design Requirements:
+1. True Positives (20 alerts): Cover diverse kill-chain stages—phishing with mismatched Return-Path/SPF failures, brute-force followed by success, impossible-travel VPN logins, encoded PowerShell download cradles, LSASS credential dumping, web shells, lateral RDP/WinRM/SMB movement, DNS TXT tunneling, exposed cloud IAM keys, SQLi/CVE exploits, and ransomware file renames. Mix severities (Critical, High, Medium, Low).
+2. Subtle False Positives (6 alerts): Look suspicious at first glance and require checking raw_log/context—e.g.:
+   - Authorized internal scanner (10.0.4.22) referencing an approved change ticket (CHG-2025-xxx)
+   - Encoded PowerShell deployment script executed by a CI/CD service account (svc-deploy)
+   - Developer compiling a local binary inside ./target/debug/ under cargo
+   - 2–3 MFA failures from the user's known corporate workstation before succeeding
+   - Authenticated vendor newsletter (spf=pass dkim=pass dmarc=pass) tripped by a keyword rule
+   - Authorized scheduled backup transfer matching an approved maintenance window
+3. Decoder-Ready Artifacts:
+   - For encoded PowerShell alerts, include a valid Base64 string after \`-EncodedCommand \` inside raw_log (UTF-16LE or UTF-8) that decodes cleanly in our Artifact Decoder tab.
+   - For phishing alerts, use event_type="Phishing Email" and include realistic from/return_path/spf/dkim/dmarc tokens in raw_log.
+   - Use RFC 5737 TEST-NET ranges (198.51.100.x, 203.0.113.x, 192.0.2.x) for external attacker IPs and RFC1918 (10.x.x.x, 172.16.x.x, 192.168.x.x) for internal hosts.
+4. Strict Anti-Spoiler Rule: NEVER mention "false positive", "benign", "legitimate", "true positive", "malicious", "normal user error", "maintenance window", or "attack" in description or raw_log. Keep descriptions strictly neutral SIEM summaries. Put the verdict and reasoning ONLY inside rationale.
+5. Allowed event_type values (so SOP playbooks match): Brute-force, Malware Detected, Phishing Email, Suspicious Login, Data Exfiltration Attempt, Privilege Escalation, Ransomware Activity, Suspicious DNS Query, Unauthorized Access, Port Scan, Web Shell Detected, Malicious Script Execution, Failed MFA Attempt, Suspicious Process, Exploit Attempt, Credential Dumping Attempt.
 
 Formatting Rules:
 - Output ONLY raw CSV text (no markdown code fences, no intro or summary).
-- Wrap any field containing commas in double quotes, and escape internal double quotes as "".
-- timestamp format: YYYY-MM-DD HH:MM (realistic 1-shift timeline spanning ~8 hours).
+- Wrap fields containing commas in double quotes and escape internal double quotes as "".
+- timestamp format: YYYY-MM-DD HH:MM (spanning one 8-hour shift).
 - severity must be one of: Critical, High, Medium, Low.
 - is_false_positive must be lowercase true or false.
-- Include accurate mitre_id (e.g., T1059.001) and mitre_tactic (e.g., Execution) for every row.`;
+- Leave campaign_id and campaign_name empty and set campaign_stage to 0 for standalone alerts.`;
 
 const EVENT_TYPES = [
   "Brute-force",
@@ -82,6 +96,18 @@ export function ScenariosPage() {
     await navigator.clipboard.writeText(AI_PROMPT_TEMPLATE);
     setCopiedPrompt(true);
     setTimeout(() => setCopiedPrompt(false), 2000);
+  };
+
+  const handleDownloadSampleCsv = () => {
+    const blob = new Blob([SAMPLE_CSV_CONTENT], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "simlab_v3_sample_alerts.csv";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   const handleCsvUpload = async (e: React.FormEvent) => {
@@ -161,13 +187,18 @@ export function ScenariosPage() {
             }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-              <Sparkles size={18} color="#38bdf8" />
-              <h3 style={{ margin: 0 }}>AI Prompt Template (1-Click Copy)</h3>
+              <Sparkles size={16} color="var(--text-secondary)" />
+              <h3 style={{ margin: 0, fontSize: "0.95rem", fontWeight: 600 }}>AI Prompt Template (v3.0)</h3>
             </div>
-            <button type="button" className="btn btn-cyan" onClick={handleCopyPrompt}>
-              {copiedPrompt ? <Check size={15} /> : <Copy size={15} />}
-              {copiedPrompt ? "Copied!" : "Copy AI Prompt"}
-            </button>
+            <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap" }}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={handleDownloadSampleCsv}>
+                <Download size={14} /> Sample CSV
+              </button>
+              <button type="button" className="btn btn-cyan btn-sm" onClick={handleCopyPrompt}>
+                {copiedPrompt ? <Check size={14} /> : <Copy size={14} />}
+                {copiedPrompt ? "Copied!" : "Copy AI Prompt"}
+              </button>
+            </div>
           </div>
           <p style={{ color: "var(--text-secondary)", fontSize: "0.88rem", marginTop: 0 }}>
             Paste this prompt into any AI assistant, save the output as a <code>.csv</code> file, and
@@ -182,8 +213,8 @@ export function ScenariosPage() {
 
         <section className="panel">
           <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.75rem" }}>
-            <FileUp size={18} color="#4ade80" />
-            <h3 style={{ margin: 0 }}>Import Alerts from CSV</h3>
+            <FileUp size={16} color="var(--text-secondary)" />
+            <h3 style={{ margin: 0, fontSize: "0.95rem", fontWeight: 600 }}>Import Alerts from CSV</h3>
           </div>
           <form onSubmit={handleCsvUpload} style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
             <div className="field">
@@ -232,8 +263,8 @@ export function ScenariosPage() {
 
       <section className="panel">
         <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.9rem" }}>
-          <PlusCircle size={18} color="#38bdf8" />
-          <h3 style={{ margin: 0 }}>Craft Single Custom Scenario</h3>
+          <PlusCircle size={16} color="var(--text-secondary)" />
+          <h3 style={{ margin: 0, fontSize: "0.95rem", fontWeight: 600 }}>Create Single Scenario</h3>
         </div>
 
         <form onSubmit={handleCreateSingle} style={{ display: "flex", flexDirection: "column", gap: "0.95rem" }}>

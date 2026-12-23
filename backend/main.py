@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint for SOC-L1 SimLab v2.0."""
+"""FastAPI application entrypoint for SOC-L1 SimLab v3.0."""
 
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,6 +16,7 @@ from .schemas import (
     AlertPublic,
     AnalyticsSummary,
     IOCLookupRequest,
+    SensorLogRecord,
     ShiftResetRequest,
     ThreatIntelReport,
     TicketEvaluation,
@@ -36,8 +37,8 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="SOC-L1 SimLab API",
-    version="2.0.0",
-    description="Next-Gen SOC Level 1 Alert Triage Simulator REST API",
+    version="3.0.0",
+    description="Next-Gen SOC Level 1 Hands-On Triage Lab REST API (SQLAlchemy 2.0 + Alembic)",
     lifespan=lifespan,
 )
 
@@ -58,9 +59,12 @@ def health_check() -> dict[str, object]:
     analytics = database.get_analytics()
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "3.0.0",
+        "db_dialect": database.get_database_dialect(),
         "total_alerts": analytics.total_alerts,
         "triaged_count": analytics.triaged_count,
+        "ioc_lookups_count": analytics.ioc_lookups_count,
+        "total_logs_count": analytics.total_logs_count,
     }
 
 
@@ -70,12 +74,14 @@ def get_alerts(
     status: str = Query(default="all", pattern="^(all|open|triaged)$"),
     search: str | None = Query(default=None),
     detection_tool: str | None = Query(default=None),
+    campaign_id: str | None = Query(default=None),
 ) -> list[AlertPublic]:
     return database.list_alerts(
         severity=severity,
         status=status,
         search=search,
         detection_tool=detection_tool,
+        campaign_id=campaign_id,
     )
 
 
@@ -85,6 +91,24 @@ def get_alert(alert_id: int) -> AlertDetail:
     if not detail:
         raise HTTPException(status_code=404, detail=f"Alert {alert_id} not found.")
     return detail
+
+
+@app.delete("/api/alerts/{alert_id}", status_code=204)
+def remove_custom_alert(alert_id: int) -> None:
+    try:
+        database.delete_custom_alert(alert_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@app.get("/api/alerts/{alert_id}/lookups", response_model=list[ThreatIntelReport])
+def get_alert_lookups(alert_id: int) -> list[ThreatIntelReport]:
+    try:
+        return database.list_alert_lookups(alert_id=alert_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.post("/api/alerts/{alert_id}/lookup", response_model=ThreatIntelReport)
@@ -114,6 +138,16 @@ async def import_alerts_csv(file: UploadFile = File(...)) -> AlertImportResult:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.get("/api/logs", response_model=list[SensorLogRecord])
+def get_logs(
+    q: str | None = Query(default=None),
+    source: str | None = Query(default=None),
+    level: str | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=500),
+) -> list[SensorLogRecord]:
+    return database.search_sensor_logs(query=q, source=source, level=level, limit=limit)
+
+
 @app.post("/api/tickets", response_model=TicketEvaluation, status_code=201)
 def create_ticket(payload: TicketSubmit) -> TicketEvaluation:
     try:
@@ -121,11 +155,20 @@ def create_ticket(payload: TicketSubmit) -> TicketEvaluation:
             alert_id=payload.alert_id,
             action=payload.action,
             notes=payload.notes,
+            elapsed_seconds=payload.elapsed_seconds,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except FileExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.delete("/api/tickets/{ticket_id}", status_code=204)
+def reopen_ticket(ticket_id: str) -> None:
+    try:
+        database.delete_ticket(ticket_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.get("/api/tickets", response_model=list[TicketRecord])

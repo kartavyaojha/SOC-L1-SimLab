@@ -33,7 +33,7 @@ export function ProgressPage() {
   };
 
   if (loading || !data) {
-    return <div className="panel">Loading shift analytics...</div>;
+    return <div className="panel muted">Loading shift analytics…</div>;
   }
 
   const pct = data.total_alerts > 0 ? Math.round((data.triaged_count / data.total_alerts) * 100) : 0;
@@ -42,75 +42,77 @@ export function ProgressPage() {
     <div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Progress & Shift Analytics</h1>
+          <h1 className="page-title">Analytics</h1>
           <p className="page-subtitle">
-            Persistent triage metrics stored in SQLite across sessions and page reloads.
+            Decision accuracy, handoff note quality, triage speed, and shift coverage persisted in SQLAlchemy.
           </p>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", flexWrap: "wrap" }}>
-          <label style={{ display: "flex", alignItems: "center", gap: "0.4rem", fontSize: "0.84rem" }}>
+          <label style={{ display: "flex", alignItems: "center", gap: "0.4rem", fontSize: "0.82rem", color: "var(--text-secondary)" }}>
             <input
               type="checkbox"
               checked={includeCustom}
               onChange={(e) => setIncludeCustom(e.target.checked)}
             />
-            Also remove custom alerts
+            Remove custom alerts
           </label>
-          <button type="button" className="btn btn-danger" onClick={handleReset} disabled={resetting}>
-            <RotateCcw size={15} />
-            {resetting ? "Resetting..." : "Reset Shift"}
+          <button type="button" className="btn btn-danger btn-sm" onClick={handleReset} disabled={resetting}>
+            <RotateCcw size={14} />
+            {resetting ? "Resetting…" : "Reset shift"}
           </button>
         </div>
       </div>
 
       <div className="kpi-grid">
         <div className="kpi-card">
-          <div className="kpi-label">Triaged Alerts</div>
+          <div className="kpi-label">Triaged alerts</div>
           <div className="kpi-value">
             {data.triaged_count} / {data.total_alerts}
           </div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Triage Accuracy</div>
-          <div className="kpi-value" style={{ color: "var(--accent-cyan)" }}>
-            {data.accuracy_pct}%
-          </div>
+          <div className="kpi-label">Decision accuracy</div>
+          <div className="kpi-value">{data.accuracy_pct}%</div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Escalated</div>
-          <div className="kpi-value" style={{ color: "var(--sev-high)" }}>
-            {data.escalated_count}
-          </div>
+          <div className="kpi-label">Avg note quality</div>
+          <div className="kpi-value">{data.avg_note_score ?? 0}<span className="dim" style={{ fontSize: "0.95rem" }}>/100</span></div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Closed as FP</div>
-          <div className="kpi-value" style={{ color: "var(--accent-green)" }}>
-            {data.closed_fp_count}
-          </div>
+          <div className="kpi-label">Avg triage time</div>
+          <div className="kpi-value">{data.avg_elapsed_seconds ? `${Math.round(data.avg_elapsed_seconds)}s` : "—"}</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">Saved IOC lookups</div>
+          <div className="kpi-value">{data.ioc_lookups_count ?? 0}</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">Indexed SIEM logs</div>
+          <div className="kpi-value">{data.total_logs_count ?? 0}</div>
         </div>
       </div>
 
-      <section className="panel" style={{ marginBottom: "1.25rem" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem" }}>
-          <strong>Overall Shift Completion</strong>
+      <section className="panel" style={{ marginBottom: "1.1rem" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.45rem", fontSize: "0.84rem" }}>
+          <strong>Overall shift completion</strong>
           <span className="mono">{pct}%</span>
         </div>
-        <div className="progress-track" style={{ height: "11px" }}>
+        <div className="progress-track">
           <div className="progress-fill" style={{ width: `${pct}%` }} />
         </div>
       </section>
 
       <div className="inv-layout">
         <section className="panel">
-          <h3 style={{ marginTop: 0 }}>Accuracy by Severity</h3>
+          <h3 style={{ marginTop: 0, fontSize: "0.95rem" }}>Accuracy by severity</h3>
           <div style={{ display: "flex", flexDirection: "column", gap: "0.8rem" }}>
             {data.by_severity.map((item) => (
               <div key={item.label}>
-                <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.86rem" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.82rem" }}>
                   <span>{item.label}</span>
-                  <span className="mono">
-                    {item.triaged}/{item.total} triaged • {item.accuracy_pct}% acc
+                  <span className="mono muted">
+                    {item.triaged}/{item.total} triaged · {item.accuracy_pct}% acc
                   </span>
                 </div>
                 <div className="progress-track" style={{ marginTop: "0.35rem" }}>
@@ -125,12 +127,12 @@ export function ProgressPage() {
         </section>
 
         <section className="panel">
-          <h3 style={{ marginTop: 0 }}>Coverage by Event Type</h3>
+          <h3 style={{ marginTop: 0, fontSize: "0.95rem" }}>Coverage by event type</h3>
           <div className="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Event Type</th>
+                  <th>Event type</th>
                   <th>Triaged</th>
                   <th>Accuracy</th>
                 </tr>
@@ -139,9 +141,7 @@ export function ProgressPage() {
                 {data.by_event_type.map((item) => (
                   <tr key={item.label}>
                     <td>{item.label}</td>
-                    <td className="mono">
-                      {item.triaged}/{item.total}
-                    </td>
+                    <td className="mono">{item.triaged}/{item.total}</td>
                     <td className="mono">{item.triaged ? `${item.accuracy_pct}%` : "—"}</td>
                   </tr>
                 ))}

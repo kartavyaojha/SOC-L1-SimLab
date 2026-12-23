@@ -1,17 +1,21 @@
 import { useEffect, useState } from "react";
-import { NavLink, Outlet } from "react-router-dom";
-import {
-  Activity,
-  BarChart3,
-  FilePlus2,
-  ListChecks,
-  ShieldAlert,
-  Terminal,
-} from "lucide-react";
+import { NavLink, Outlet, useNavigate } from "react-router-dom";
+import { ArrowRight, Shield } from "lucide-react";
 import { api } from "../api/client";
 import type { AnalyticsSummary } from "../types/soc";
 
+const NAV_ITEMS = [
+  { to: "/", label: "Queue", end: true },
+  { to: "/logs", label: "Logs", end: false },
+  { to: "/tools", label: "Decoders", end: false },
+  { to: "/tickets", label: "Tickets", end: false },
+  { to: "/progress", label: "Analytics", end: false },
+  { to: "/scenarios", label: "Scenarios", end: false },
+  { to: "/about", label: "About", end: false },
+];
+
 export function Layout() {
+  const navigate = useNavigate();
   const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
 
   const refreshAnalytics = () => {
@@ -19,7 +23,7 @@ export function Layout() {
       .getAnalytics()
       .then(setAnalytics)
       .catch(() => {
-        /* ignore transient sidebar poll error */
+        /* ignore transient poll error */
       });
   };
 
@@ -30,73 +34,64 @@ export function Layout() {
     return () => window.removeEventListener("soc-shift-updated", onShiftUpdate);
   }, []);
 
-  const pct =
-    analytics && analytics.total_alerts > 0
-      ? Math.round((analytics.triaged_count / analytics.total_alerts) * 100)
-      : 0;
+  const openNextAlert = async () => {
+    try {
+      const open = await api.listAlerts({ status: "open" });
+      if (open.length > 0) {
+        navigate(`/investigate/${open[0].id}`);
+      } else {
+        navigate("/");
+      }
+    } catch {
+      navigate("/");
+    }
+  };
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-icon">
-            <ShieldAlert size={20} />
+      <header className="topbar">
+        <div className="topbar-inner">
+          <div className="topbar-left">
+            <NavLink to="/" className="brand">
+              <span className="brand-mark">
+                <Shield size={14} />
+              </span>
+              <span>SOC-L1 SimLab</span>
+              <span className="brand-ver">v3.0</span>
+            </NavLink>
+
+            <nav className="topnav" aria-label="Primary navigation">
+              {NAV_ITEMS.map((item) => (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  end={item.end}
+                  className={({ isActive }) => `topnav-link ${isActive ? "active" : ""}`}
+                >
+                  {item.label}
+                </NavLink>
+              ))}
+            </nav>
           </div>
-          <div>
-            <div className="brand-title">SOC-L1 SimLab</div>
-            <div className="brand-sub">Blue Team Triage v2.0</div>
+
+          <div className="topbar-right">
+            <div className="shift-readout" title="Shift progress and accuracy">
+              <span>
+                <strong>{analytics ? `${analytics.triaged_count}/${analytics.total_alerts}` : "—"}</strong> triaged
+              </span>
+              <span className="dim">·</span>
+              <span>
+                <strong>{analytics ? `${analytics.accuracy_pct}%` : "0%"}</strong> acc
+              </span>
+            </div>
+
+            <button type="button" className="btn btn-primary btn-sm" onClick={openNextAlert}>
+              Next open
+              <ArrowRight size={13} />
+            </button>
           </div>
         </div>
-
-        <nav className="nav-list" aria-label="Primary Navigation">
-          <NavLink to="/" end className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`}>
-            <Activity size={17} />
-            War Room Queue
-          </NavLink>
-          <NavLink to="/progress" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`}>
-            <BarChart3 size={17} />
-            Progress & Analytics
-          </NavLink>
-          <NavLink to="/tickets" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`}>
-            <ListChecks size={17} />
-            Ticket Log
-          </NavLink>
-          <NavLink to="/scenarios" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`}>
-            <FilePlus2 size={17} />
-            Scenario Studio
-          </NavLink>
-          <NavLink to="/about" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`}>
-            <Terminal size={17} />
-            About & Bio
-          </NavLink>
-        </nav>
-
-        <div className="shift-widget">
-          <div className="shift-widget-header">
-            <span>Shift Progress</span>
-            <span className="mono">
-              {analytics ? `${analytics.triaged_count}/${analytics.total_alerts}` : "—"}
-            </span>
-          </div>
-          <div className="progress-track">
-            <div className="progress-fill" style={{ width: `${pct}%` }} />
-          </div>
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              marginTop: "0.55rem",
-              fontSize: "0.76rem",
-              color: "var(--text-muted)",
-            }}
-          >
-            <span>Accuracy</span>
-            <span className="mono" style={{ color: "var(--accent-cyan)" }}>
-              {analytics ? `${analytics.accuracy_pct}%` : "0%"}
-            </span>
-          </div>
-        </div>
-      </aside>
+      </header>
 
       <main className="main-content">
         <Outlet />

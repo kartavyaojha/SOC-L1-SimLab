@@ -1,4 +1,8 @@
-"""SQLite persistence layer, seed loader, and forgiving CSV importer."""
+"""SQLAlchemy 2.0 persistence layer, seed loader, SIEM log engine, and rubric grading.
+
+Supports SQLite (zero-setup default via SIMLAB_DB_PATH or data/simlab.db)
+and PostgreSQL (via DATABASE_URL env var).
+"""
 
 from __future__ import annotations
 
@@ -6,15 +10,22 @@ import csv
 import io
 import json
 import os
-import sqlite3
+import re
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
+from sqlalchemy import Engine, case, create_engine, delete, event, func, or_, select
+from sqlalchemy.orm import Session, joinedload, sessionmaker
+
 from .enrichment import build_investigation_workbench, lookup_ioc_report
+from .log_generator import build_background_noise_logs, build_sensor_logs_for_alert
+from .models import AlertModel, Base, IOCLookupModel, SensorLogModel, TicketModel
 from .playbooks import evaluate_triage, get_playbook
+from .rubric import evaluate_notes_rubric
 from .schemas import (
     AlertCreate,
     AlertDetail,
@@ -22,6 +33,9 @@ from .schemas import (
     AlertPublic,
     AnalyticsSummary,
     BreakdownItem,
+    CampaignSibling,
+    RubricCheck,
+    SensorLogRecord,
     ThreatIntelReport,
     TicketEvaluation,
     TicketRecord,
@@ -30,6 +44,9 @@ from .schemas import (
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "simlab.db"
 DEFAULT_SEED_CSV = PROJECT_ROOT / "data" / "alerts.csv"
+
+_ENGINE_CACHE_LOCK = threading.Lock()
+_ENGINE_CACHE: dict[str, tuple[Engine, sessionmaker[Session]]] = {}
 
 CSV_HEADER_ALIASES: dict[str, str] = {
     "timestamp": "timestamp",
@@ -104,6 +121,9 @@ CSV_HEADER_ALIASES: dict[str, str] = {
     "explanation": "rationale",
     "reason": "rationale",
     "answer_rationale": "rationale",
+    "campaign_id": "campaign_id",
+    "campaign_name": "campaign_name",
+    "campaign_stage": "campaign_stage",
 }
 
 SEVERITY_MAP: dict[str, str] = {
@@ -118,14 +138,14 @@ SEVERITY_MAP: dict[str, str] = {
     "informational": "Low",
 }
 
+_QUERY_TOKEN_RE = re.compile(r'([a-zA-Z_]+):("([^"]+)"|(\S+))')
+
 
 def utc_now_str() -> str:
-    """Return current UTC timestamp string without deprecated naive utcnow()."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
 def parse_bool(value: object) -> bool:
-    """Parse mixed boolean representations from CSV/AI output safely."""
     if isinstance(value, bool):
         return value
     if value is None:
@@ -138,8 +158,14 @@ def parse_bool(value: object) -> bool:
     return False
 
 
+def parse_int(value: object) -> int:
+    try:
+        return int(str(value or "0").strip())
+    except ValueError:
+        return 0
+
+
 def normalize_severity(value: object) -> str:
-    """Normalize severity strings to one of Critical, High, Medium, Low."""
     if value is None:
         return "Medium"
     key = str(value).strip().lower()
@@ -147,7 +173,6 @@ def normalize_severity(value: object) -> str:
 
 
 def normalize_header(raw_header: str) -> str:
-    """Normalize CSV column header casing/whitespace and map known aliases."""
     cleaned = raw_header.strip().lstrip("\ufeff").lower().replace("-", "_").replace(" ", "_")
     while "__" in cleaned:
         cleaned = cleaned.replace("__", "_")
@@ -158,150 +183,194 @@ def get_db_path() -> Path:
     return Path(os.getenv("SIMLAB_DB_PATH", str(DEFAULT_DB_PATH)))
 
 
+def get_database_url(db_path: Path | None = None) -> str:
+    if db_path is not None:
+        path = db_path.resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return f"sqlite:///{path.as_posix()}"
+
+    explicit_url = os.getenv("DATABASE_URL", "").strip()
+    if explicit_url:
+        if explicit_url.startswith("postgres://"):
+            return explicit_url.replace("postgres://", "postgresql://", 1)
+        return explicit_url
+
+    path = get_db_path().resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return f"sqlite:///{path.as_posix()}"
+
+
 def get_seed_csv_path() -> Path:
     return Path(os.getenv("SIMLAB_SEED_CSV", str(DEFAULT_SEED_CSV)))
 
 
+def get_engine_and_sessionmaker(db_path: Path | None = None) -> tuple[Engine, sessionmaker[Session]]:
+    url = get_database_url(db_path)
+    with _ENGINE_CACHE_LOCK:
+        cached = _ENGINE_CACHE.get(url)
+        if cached is not None:
+            return cached
+
+        connect_args = {"check_same_thread": False} if url.startswith("sqlite:") else {}
+        engine = create_engine(url, connect_args=connect_args, future=True)
+
+        if url.startswith("sqlite:"):
+
+            @event.listens_for(engine, "connect")
+            def _enable_sqlite_fks(dbapi_conn, _connection_record) -> None:
+                cursor = dbapi_conn.cursor()
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.close()
+
+        factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
+        _ENGINE_CACHE[url] = (engine, factory)
+        return engine, factory
+
+
+def get_database_dialect(db_path: Path | None = None) -> str:
+    engine, _ = get_engine_and_sessionmaker(db_path)
+    return engine.dialect.name
+
+
 @contextmanager
-def get_connection(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
-    path = db_path or get_db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
+def get_session(db_path: Path | None = None) -> Iterator[Session]:
+    _, factory = get_engine_and_sessionmaker(db_path)
+    session = factory()
     try:
-        yield conn
-        conn.commit()
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
     finally:
-        conn.close()
+        session.close()
 
 
 def init_db(db_path: Path | None = None) -> None:
-    """Create SQLite tables if they do not exist."""
-    with get_connection(db_path) as conn:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS alerts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                source_ip TEXT NOT NULL,
-                destination_ip TEXT NOT NULL DEFAULT '',
-                username TEXT NOT NULL DEFAULT '',
-                event_type TEXT NOT NULL,
-                severity TEXT NOT NULL,
-                description TEXT NOT NULL,
-                is_false_positive INTEGER NOT NULL DEFAULT 0,
-                asset TEXT NOT NULL DEFAULT '',
-                location TEXT NOT NULL DEFAULT '',
-                detection_tool TEXT NOT NULL DEFAULT '',
-                raw_log TEXT NOT NULL DEFAULT '',
-                mitre_id TEXT NOT NULL DEFAULT '',
-                mitre_tactic TEXT NOT NULL DEFAULT '',
-                rationale TEXT NOT NULL DEFAULT '',
-                is_custom INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS tickets (
-                id TEXT PRIMARY KEY,
-                alert_id INTEGER NOT NULL UNIQUE REFERENCES alerts(id) ON DELETE CASCADE,
-                action TEXT NOT NULL,
-                notes TEXT NOT NULL,
-                status TEXT NOT NULL,
-                time_handled TEXT NOT NULL,
-                correct INTEGER NOT NULL,
-                recommended_actions TEXT NOT NULL
-            );
-            """
-        )
+    engine, _ = get_engine_and_sessionmaker(db_path)
+    Base.metadata.create_all(bind=engine)
 
 
-def _row_to_alert_public(row: sqlite3.Row) -> AlertPublic:
+def _alert_to_public(alert: AlertModel, triaged: bool) -> AlertPublic:
     return AlertPublic(
-        id=row["id"],
-        timestamp=row["timestamp"],
-        source_ip=row["source_ip"],
-        destination_ip=row["destination_ip"],
-        username=row["username"],
-        event_type=row["event_type"],
-        severity=row["severity"],
-        description=row["description"],
-        asset=row["asset"],
-        location=row["location"],
-        detection_tool=row["detection_tool"],
-        raw_log=row["raw_log"],
-        mitre_id=row["mitre_id"],
-        mitre_tactic=row["mitre_tactic"],
-        is_custom=bool(row["is_custom"]),
-        triaged=bool(row["triaged"]),
+        id=alert.id,
+        timestamp=alert.timestamp,
+        source_ip=alert.source_ip,
+        destination_ip=alert.destination_ip,
+        username=alert.username,
+        event_type=alert.event_type,
+        severity=alert.severity,
+        description=alert.description,
+        asset=alert.asset,
+        location=alert.location,
+        detection_tool=alert.detection_tool,
+        raw_log=alert.raw_log,
+        mitre_id=alert.mitre_id,
+        mitre_tactic=alert.mitre_tactic,
+        campaign_id=alert.campaign_id or "",
+        campaign_name=alert.campaign_name or "",
+        campaign_stage=int(alert.campaign_stage or 0),
+        is_custom=bool(alert.is_custom),
+        triaged=triaged,
     )
 
 
-def _row_to_ticket_record(row: sqlite3.Row) -> TicketRecord:
+def _ticket_to_record(ticket: TicketModel, alert: AlertModel) -> TicketRecord:
+    raw_checks = []
+    try:
+        raw_checks = json.loads(ticket.rubric_json or "[]")
+    except json.JSONDecodeError:
+        raw_checks = []
     return TicketRecord(
-        id=row["id"],
-        alert_id=row["alert_id"],
-        action=row["action"],
-        notes=row["notes"],
-        status=row["status"],
-        time_handled=row["time_handled"],
-        correct=bool(row["correct"]),
-        recommended_actions=json.loads(row["recommended_actions"]),
-        rationale=row["rationale"] or "",
-        timestamp=row["timestamp"] or "",
-        event_type=row["event_type"] or "",
-        severity=row["severity"] or "",
-        source_ip=row["source_ip"] or "",
-        destination_ip=row["destination_ip"] or "",
-        username=row["username"] or "",
-        asset=row["asset"] or "",
-        location=row["location"] or "",
-        detection_tool=row["detection_tool"] or "",
-        mitre_id=row["mitre_id"] or "",
-        raw_log=row["raw_log"] or "",
+        id=ticket.id,
+        alert_id=ticket.alert_id,
+        action=ticket.action,
+        notes=ticket.notes,
+        status=ticket.status,
+        time_handled=ticket.time_handled,
+        correct=bool(ticket.correct),
+        recommended_actions=json.loads(ticket.recommended_actions),
+        rationale=alert.rationale or "",
+        note_score=int(ticket.note_score or 0),
+        rubric_checks=[RubricCheck(**c) for c in raw_checks],
+        elapsed_seconds=int(ticket.elapsed_seconds or 0),
+        timestamp=alert.timestamp or "",
+        event_type=alert.event_type or "",
+        severity=alert.severity or "",
+        source_ip=alert.source_ip or "",
+        destination_ip=alert.destination_ip or "",
+        username=alert.username or "",
+        asset=alert.asset or "",
+        location=alert.location or "",
+        detection_tool=alert.detection_tool or "",
+        mitre_id=alert.mitre_id or "",
+        raw_log=alert.raw_log or "",
     )
 
 
-def _insert_alert_row(
-    conn: sqlite3.Connection,
-    data: dict[str, object],
-    is_custom: bool = False,
-) -> int:
-    cursor = conn.execute(
-        """
-        INSERT INTO alerts (
-            timestamp, source_ip, destination_ip, username, event_type,
-            severity, description, is_false_positive, asset, location,
-            detection_tool, raw_log, mitre_id, mitre_tactic, rationale,
-            is_custom, created_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            str(data.get("timestamp") or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")),
-            str(data.get("source_ip") or "0.0.0.0"),
-            str(data.get("destination_ip") or ""),
-            str(data.get("username") or ""),
-            str(data["event_type"]),
-            normalize_severity(data.get("severity")),
-            str(data["description"]),
-            1 if parse_bool(data.get("is_false_positive")) else 0,
-            str(data.get("asset") or ""),
-            str(data.get("location") or ""),
-            str(data.get("detection_tool") or "SIEM"),
-            str(data.get("raw_log") or ""),
-            str(data.get("mitre_id") or ""),
-            str(data.get("mitre_tactic") or ""),
-            str(data.get("rationale") or "Evaluated using standard SOC L1 runbook criteria."),
-            1 if is_custom else 0,
-            utc_now_str(),
-        ),
+def _lookup_to_report(row: IOCLookupModel) -> ThreatIntelReport:
+    return ThreatIntelReport(
+        ioc_id=row.ioc_id,
+        ioc_type=row.ioc_type,
+        value=row.value,
+        provider=row.provider,
+        verdict_badge=row.verdict_badge,
+        confidence_score=row.confidence_score,
+        summary=row.summary,
+        details=json.loads(row.details_json or "{}"),
+        looked_up_at=row.looked_up_at,
     )
-    return int(cursor.lastrowid)
+
+
+def _log_to_record(row: SensorLogModel) -> SensorLogRecord:
+    return SensorLogRecord(
+        id=row.id,
+        alert_id=row.alert_id,
+        timestamp=row.timestamp,
+        source=row.source,
+        event_id=row.event_id,
+        level=row.level,
+        host=row.host,
+        username=row.username,
+        src_ip=row.src_ip,
+        dst_ip=row.dst_ip,
+        message=row.message,
+        raw_event=row.raw_event,
+    )
+
+
+def _build_alert_model(data: dict[str, object], is_custom: bool = False) -> AlertModel:
+    return AlertModel(
+        timestamp=str(data.get("timestamp") or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")),
+        source_ip=str(data.get("source_ip") or "0.0.0.0"),
+        destination_ip=str(data.get("destination_ip") or ""),
+        username=str(data.get("username") or ""),
+        event_type=str(data["event_type"]),
+        severity=normalize_severity(data.get("severity")),
+        description=str(data["description"]),
+        is_false_positive=parse_bool(data.get("is_false_positive")),
+        asset=str(data.get("asset") or ""),
+        location=str(data.get("location") or ""),
+        detection_tool=str(data.get("detection_tool") or "SIEM"),
+        raw_log=str(data.get("raw_log") or ""),
+        mitre_id=str(data.get("mitre_id") or ""),
+        mitre_tactic=str(data.get("mitre_tactic") or ""),
+        rationale=str(data.get("rationale") or "Evaluated using standard SOC L1 runbook criteria."),
+        campaign_id=str(data.get("campaign_id") or ""),
+        campaign_name=str(data.get("campaign_name") or ""),
+        campaign_stage=parse_int(data.get("campaign_stage")),
+        is_custom=is_custom,
+        created_at=utc_now_str(),
+    )
+
+
+def _insert_logs_for_alert(session: Session, alert: AlertModel) -> int:
+    rows = build_sensor_logs_for_alert(alert.to_dict())
+    session.add_all([SensorLogModel(**r) for r in rows])
+    return len(rows)
 
 
 def parse_csv_rows(csv_text: str) -> tuple[list[dict[str, object]], list[str]]:
-    """Parse CSV text with forgiving header normalization, aliases, and defaults."""
     stripped = csv_text.strip()
     if not stripped:
         raise ValueError("CSV content is empty.")
@@ -322,11 +391,9 @@ def parse_csv_rows(csv_text: str) -> tuple[list[dict[str, object]], list[str]]:
                 continue
             canon_key = normalize_header(raw_key)
             val = raw_val.strip() if isinstance(raw_val, str) else raw_val
-            # Prefer non-empty value if an alias and canonical column both appear
             if canon_key not in mapped or not mapped[canon_key]:
                 mapped[canon_key] = val
 
-        # Skip completely blank lines
         if not any(str(v or "").strip() for v in mapped.values()):
             continue
 
@@ -353,6 +420,9 @@ def parse_csv_rows(csv_text: str) -> tuple[list[dict[str, object]], list[str]]:
         mapped.setdefault("raw_log", "")
         mapped.setdefault("mitre_id", "")
         mapped.setdefault("mitre_tactic", "")
+        mapped.setdefault("campaign_id", "")
+        mapped.setdefault("campaign_name", "")
+        mapped["campaign_stage"] = parse_int(mapped.get("campaign_stage"))
         if not str(mapped.get("rationale") or "").strip():
             mapped["rationale"] = (
                 "Closed as benign false positive per scenario metadata."
@@ -365,25 +435,42 @@ def parse_csv_rows(csv_text: str) -> tuple[list[dict[str, object]], list[str]]:
     return normalized_rows, warnings
 
 
+def seed_sensor_logs_if_empty(db_path: Path | None = None) -> int:
+    """Seed correlated sensor logs + benign background noise if sensor_logs table is empty."""
+    init_db(db_path)
+    with get_session(db_path) as session:
+        count = session.scalar(select(func.count(SensorLogModel.id))) or 0
+        if count > 0:
+            return 0
+        total = 0
+        alerts = session.execute(select(AlertModel).order_by(AlertModel.id.asc())).scalars().all()
+        for alert in alerts:
+            total += _insert_logs_for_alert(session, alert)
+        noise = build_background_noise_logs()
+        session.add_all([SensorLogModel(**r) for r in noise])
+        return total + len(noise)
+
+
 def seed_alerts_if_empty(
     db_path: Path | None = None,
     seed_csv_path: Path | None = None,
 ) -> int:
-    """Seed database from data/alerts.csv when alerts table is empty."""
+    """Seed database from data/alerts.csv and populate multi-sensor SIEM logs."""
     init_db(db_path)
-    with get_connection(db_path) as conn:
-        count = conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
-        if count > 0:
-            return 0
+    seeded = 0
+    with get_session(db_path) as session:
+        count = session.scalar(select(func.count(AlertModel.id))) or 0
+        if count == 0:
+            csv_path = seed_csv_path or get_seed_csv_path()
+            if csv_path.exists():
+                rows, _ = parse_csv_rows(csv_path.read_text(encoding="utf-8"))
+                models = [_build_alert_model(row, is_custom=False) for row in rows]
+                session.add_all(models)
+                session.flush()
+                seeded = len(models)
 
-        csv_path = seed_csv_path or get_seed_csv_path()
-        if not csv_path.exists():
-            return 0
-
-        rows, _ = parse_csv_rows(csv_path.read_text(encoding="utf-8"))
-        for row in rows:
-            _insert_alert_row(conn, row, is_custom=False)
-        return len(rows)
+    seed_sensor_logs_if_empty(db_path)
+    return seeded
 
 
 def list_alerts(
@@ -391,98 +478,202 @@ def list_alerts(
     status: str = "all",
     search: str | None = None,
     detection_tool: str | None = None,
+    campaign_id: str | None = None,
     db_path: Path | None = None,
 ) -> list[AlertPublic]:
-    """List alerts with optional filters and triaged status."""
-    query = """
-        SELECT
-            a.*,
-            CASE WHEN t.id IS NOT NULL THEN 1 ELSE 0 END AS triaged
-        FROM alerts a
-        LEFT JOIN tickets t ON t.alert_id = a.id
-        WHERE 1 = 1
-    """
-    params: list[object] = []
+    severity_rank = case(
+        (AlertModel.severity == "Critical", 1),
+        (AlertModel.severity == "High", 2),
+        (AlertModel.severity == "Medium", 3),
+        else_=4,
+    )
+
+    stmt = (
+        select(AlertModel, TicketModel.id)
+        .outerjoin(TicketModel, TicketModel.alert_id == AlertModel.id)
+    )
 
     if severity and severity.lower() != "all":
-        query += " AND LOWER(a.severity) = LOWER(?)"
-        params.append(severity)
+        stmt = stmt.where(func.lower(AlertModel.severity) == severity.lower())
 
     if status == "open":
-        query += " AND t.id IS NULL"
+        stmt = stmt.where(TicketModel.id.is_(None))
     elif status == "triaged":
-        query += " AND t.id IS NOT NULL"
+        stmt = stmt.where(TicketModel.id.is_not(None))
 
     if detection_tool and detection_tool.lower() != "all":
-        query += " AND LOWER(a.detection_tool) = LOWER(?)"
-        params.append(detection_tool)
+        stmt = stmt.where(func.lower(AlertModel.detection_tool) == detection_tool.lower())
+
+    if campaign_id and campaign_id.lower() != "all":
+        if campaign_id.lower() == "standalone":
+            stmt = stmt.where(AlertModel.campaign_id == "")
+        else:
+            stmt = stmt.where(func.upper(AlertModel.campaign_id) == campaign_id.upper())
 
     if search and search.strip():
-        like = f"%{search.strip().lower()}%"
-        query += """
-            AND (
-                LOWER(a.event_type) LIKE ?
-                OR LOWER(a.description) LIKE ?
-                OR LOWER(a.source_ip) LIKE ?
-                OR LOWER(a.destination_ip) LIKE ?
-                OR LOWER(a.username) LIKE ?
-                OR LOWER(a.asset) LIKE ?
-                OR LOWER(a.mitre_id) LIKE ?
+        pattern = f"%{search.strip().lower()}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(AlertModel.event_type).like(pattern),
+                func.lower(AlertModel.description).like(pattern),
+                func.lower(AlertModel.source_ip).like(pattern),
+                func.lower(AlertModel.destination_ip).like(pattern),
+                func.lower(AlertModel.username).like(pattern),
+                func.lower(AlertModel.asset).like(pattern),
+                func.lower(AlertModel.mitre_id).like(pattern),
+                func.lower(AlertModel.campaign_id).like(pattern),
+                func.lower(AlertModel.campaign_name).like(pattern),
             )
-        """
-        params.extend([like] * 7)
+        )
 
-    query += """
-        ORDER BY
-            CASE a.severity
-                WHEN 'Critical' THEN 1
-                WHEN 'High' THEN 2
-                WHEN 'Medium' THEN 3
-                ELSE 4
-            END,
-            a.id ASC
-    """
+    stmt = stmt.order_by(severity_rank, AlertModel.id.asc())
 
-    with get_connection(db_path) as conn:
-        rows = conn.execute(query, params).fetchall()
-        return [_row_to_alert_public(row) for row in rows]
+    with get_session(db_path) as session:
+        rows = session.execute(stmt).all()
+        return [_alert_to_public(alert, triaged=ticket_id is not None) for alert, ticket_id in rows]
 
 
 def get_alert_detail(alert_id: int, db_path: Path | None = None) -> AlertDetail | None:
-    """Fetch full alert details, playbook, and ticket (if already triaged)."""
-    with get_connection(db_path) as conn:
-        alert_row = conn.execute(
-            """
-            SELECT a.*, CASE WHEN t.id IS NOT NULL THEN 1 ELSE 0 END AS triaged
-            FROM alerts a
-            LEFT JOIN tickets t ON t.alert_id = a.id
-            WHERE a.id = ?
-            """,
-            (alert_id,),
-        ).fetchone()
-        if not alert_row:
+    with get_session(db_path) as session:
+        alert = session.execute(
+            select(AlertModel)
+            .options(
+                joinedload(AlertModel.ticket),
+                joinedload(AlertModel.ioc_lookups),
+                joinedload(AlertModel.sensor_logs),
+            )
+            .where(AlertModel.id == alert_id)
+        ).unique().scalar_one_or_none()
+
+        if alert is None:
             return None
 
-        ticket_row = conn.execute(
-            """
-            SELECT t.*, a.timestamp, a.event_type, a.severity, a.source_ip,
-                   a.destination_ip, a.username, a.asset, a.location,
-                   a.detection_tool, a.mitre_id, a.raw_log, a.rationale
-            FROM tickets t
-            JOIN alerts a ON a.id = t.alert_id
-            WHERE t.alert_id = ?
-            """,
-            (alert_id,),
-        ).fetchone()
+        public = _alert_to_public(alert, triaged=alert.ticket is not None)
+        workbench = build_investigation_workbench(alert.to_dict())
+        saved_lookups = [
+            _lookup_to_report(item)
+            for item in sorted(alert.ioc_lookups, key=lambda x: x.id)
+        ]
+        related_logs = [
+            _log_to_record(l)
+            for l in sorted(alert.sensor_logs, key=lambda x: (x.timestamp, x.id))
+        ]
+        ticket_record = _ticket_to_record(alert.ticket, alert) if alert.ticket is not None else None
 
-        public = _row_to_alert_public(alert_row)
-        workbench = build_investigation_workbench(dict(alert_row))
+        campaign_siblings: list[CampaignSibling] = []
+        if alert.campaign_id:
+            sib_rows = session.execute(
+                select(AlertModel, TicketModel.id)
+                .outerjoin(TicketModel, TicketModel.alert_id == AlertModel.id)
+                .where(AlertModel.campaign_id == alert.campaign_id)
+                .order_by(AlertModel.campaign_stage.asc(), AlertModel.id.asc())
+            ).all()
+            campaign_siblings = [
+                CampaignSibling(
+                    id=s_alert.id,
+                    event_type=s_alert.event_type,
+                    severity=s_alert.severity,
+                    campaign_stage=int(s_alert.campaign_stage or 0),
+                    timestamp=s_alert.timestamp,
+                    asset=s_alert.asset,
+                    triaged=t_id is not None,
+                )
+                for s_alert, t_id in sib_rows
+            ]
+
         return AlertDetail(
             **public.model_dump(),
             playbook=get_playbook(public.event_type),
             workbench=workbench,
-            ticket=_row_to_ticket_record(ticket_row) if ticket_row else None,
+            saved_lookups=saved_lookups,
+            related_logs=related_logs,
+            campaign_siblings=campaign_siblings,
+            ticket=ticket_record,
         )
+
+
+def search_sensor_logs(
+    query: str | None = None,
+    source: str | None = None,
+    level: str | None = None,
+    limit: int = 200,
+    db_path: Path | None = None,
+) -> list[SensorLogRecord]:
+    """SIEM-style log query supporting field:value tokens (host:, user:, ip:, src:, dst:, source:, event_id:, level:, alert_id:)."""
+    stmt = select(SensorLogModel)
+
+    if source and source.lower() != "all":
+        stmt = stmt.where(func.lower(SensorLogModel.source) == source.lower())
+    if level and level.lower() != "all":
+        stmt = stmt.where(func.lower(SensorLogModel.level) == level.lower())
+
+    if query and query.strip():
+        remaining = query.strip()
+        for match in _QUERY_TOKEN_RE.finditer(query):
+            field = match.group(1).lower()
+            value = (match.group(3) or match.group(4) or "").strip()
+            remaining = remaining.replace(match.group(0), " ")
+            if not value:
+                continue
+            like = f"%{value.lower()}%"
+            if field in ("host", "asset"):
+                stmt = stmt.where(func.lower(SensorLogModel.host).like(like))
+            elif field in ("user", "username", "account"):
+                stmt = stmt.where(func.lower(SensorLogModel.username).like(like))
+            elif field == "src":
+                stmt = stmt.where(func.lower(SensorLogModel.src_ip).like(like))
+            elif field == "dst":
+                stmt = stmt.where(func.lower(SensorLogModel.dst_ip).like(like))
+            elif field == "ip":
+                stmt = stmt.where(
+                    or_(
+                        func.lower(SensorLogModel.src_ip).like(like),
+                        func.lower(SensorLogModel.dst_ip).like(like),
+                    )
+                )
+            elif field in ("source", "sensor", "tool"):
+                stmt = stmt.where(func.lower(SensorLogModel.source).like(like))
+            elif field in ("event_id", "eventid", "eid"):
+                stmt = stmt.where(func.lower(SensorLogModel.event_id) == value.lower())
+            elif field == "level":
+                stmt = stmt.where(func.lower(SensorLogModel.level) == value.lower())
+            elif field in ("alert", "alert_id"):
+                try:
+                    stmt = stmt.where(SensorLogModel.alert_id == int(value))
+                except ValueError:
+                    pass
+
+        for term in remaining.split():
+            pat = f"%{term.lower()}%"
+            stmt = stmt.where(
+                or_(
+                    func.lower(SensorLogModel.message).like(pat),
+                    func.lower(SensorLogModel.raw_event).like(pat),
+                    func.lower(SensorLogModel.host).like(pat),
+                    func.lower(SensorLogModel.username).like(pat),
+                    func.lower(SensorLogModel.src_ip).like(pat),
+                    func.lower(SensorLogModel.dst_ip).like(pat),
+                    func.lower(SensorLogModel.event_id).like(pat),
+                )
+            )
+
+    stmt = stmt.order_by(SensorLogModel.timestamp.asc(), SensorLogModel.id.asc()).limit(max(1, min(limit, 500)))
+    with get_session(db_path) as session:
+        rows = session.execute(stmt).scalars().all()
+        return [_log_to_record(r) for r in rows]
+
+
+def list_alert_lookups(alert_id: int, db_path: Path | None = None) -> list[ThreatIntelReport]:
+    with get_session(db_path) as session:
+        alert = session.get(AlertModel, alert_id)
+        if alert is None:
+            raise LookupError(f"Alert {alert_id} not found.")
+        rows = session.execute(
+            select(IOCLookupModel)
+            .where(IOCLookupModel.alert_id == alert_id)
+            .order_by(IOCLookupModel.id.asc())
+        ).scalars().all()
+        return [_lookup_to_report(row) for row in rows]
 
 
 def lookup_alert_ioc(
@@ -490,53 +681,88 @@ def lookup_alert_ioc(
     ioc_id: str,
     db_path: Path | None = None,
 ) -> ThreatIntelReport:
-    """Run simulated Threat Intel lookup for an observable on a given alert."""
-    with get_connection(db_path) as conn:
-        alert_row = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
-        if not alert_row:
+    with get_session(db_path) as session:
+        alert = session.get(AlertModel, alert_id)
+        if alert is None:
             raise LookupError(f"Alert {alert_id} not found.")
-    report = lookup_ioc_report(dict(alert_row), ioc_id)
-    if not report:
-        raise LookupError(f"Observable IOC '{ioc_id}' not found on alert {alert_id}.")
-    return report
+
+        report = lookup_ioc_report(alert.to_dict(), ioc_id)
+        if report is None:
+            raise LookupError(f"Observable IOC '{ioc_id}' not found on alert {alert_id}.")
+
+        now = utc_now_str()
+        existing = session.execute(
+            select(IOCLookupModel).where(
+                IOCLookupModel.alert_id == alert_id,
+                IOCLookupModel.ioc_id == ioc_id,
+            )
+        ).scalar_one_or_none()
+
+        if existing is None:
+            record = IOCLookupModel(
+                alert_id=alert_id,
+                ioc_id=report.ioc_id,
+                ioc_type=report.ioc_type,
+                value=report.value,
+                provider=report.provider,
+                verdict_badge=report.verdict_badge,
+                confidence_score=report.confidence_score,
+                summary=report.summary,
+                details_json=json.dumps(report.details),
+                looked_up_at=now,
+            )
+            session.add(record)
+        else:
+            existing.provider = report.provider
+            existing.verdict_badge = report.verdict_badge
+            existing.confidence_score = report.confidence_score
+            existing.summary = report.summary
+            existing.details_json = json.dumps(report.details)
+            existing.looked_up_at = now
+
+        return report.model_copy(update={"looked_up_at": now})
 
 
 def create_custom_alert(payload: AlertCreate, db_path: Path | None = None) -> AlertPublic:
-    """Insert a single custom alert scenario."""
-    with get_connection(db_path) as conn:
-        alert_id = _insert_alert_row(conn, payload.model_dump(), is_custom=True)
-        row = conn.execute(
-            "SELECT *, 0 AS triaged FROM alerts WHERE id = ?",
-            (alert_id,),
-        ).fetchone()
-        return _row_to_alert_public(row)
+    with get_session(db_path) as session:
+        alert = _build_alert_model(payload.model_dump(), is_custom=True)
+        session.add(alert)
+        session.flush()
+        _insert_logs_for_alert(session, alert)
+        return _alert_to_public(alert, triaged=False)
+
+
+def delete_custom_alert(alert_id: int, db_path: Path | None = None) -> None:
+    with get_session(db_path) as session:
+        alert = session.get(AlertModel, alert_id)
+        if alert is None:
+            raise LookupError(f"Alert {alert_id} not found.")
+        if not alert.is_custom:
+            raise PermissionError("Built-in training alerts cannot be deleted.")
+        session.delete(alert)
 
 
 def import_alerts_from_csv_text(
     csv_text: str,
     db_path: Path | None = None,
 ) -> AlertImportResult:
-    """Import custom alerts from an AI-friendly or standard CSV string."""
     rows, warnings = parse_csv_rows(csv_text)
     if not rows:
         raise ValueError("No valid alert rows found. Ensure columns include at least event_type and description.")
 
-    created_ids: list[int] = []
-    with get_connection(db_path) as conn:
-        for row in rows:
-            created_ids.append(_insert_alert_row(conn, row, is_custom=True))
-
-        placeholders = ",".join("?" for _ in created_ids)
-        inserted_rows = conn.execute(
-            f"SELECT *, 0 AS triaged FROM alerts WHERE id IN ({placeholders}) ORDER BY id ASC",
-            created_ids,
-        ).fetchall()
+    models = [_build_alert_model(row, is_custom=True) for row in rows]
+    with get_session(db_path) as session:
+        session.add_all(models)
+        session.flush()
+        for m in models:
+            _insert_logs_for_alert(session, m)
+        created = [_alert_to_public(m, triaged=False) for m in models]
 
     return AlertImportResult(
-        imported_count=len(inserted_rows),
+        imported_count=len(created),
         skipped_count=len(warnings),
         warnings=warnings,
-        alerts=[_row_to_alert_public(r) for r in inserted_rows],
+        alerts=created,
     )
 
 
@@ -544,82 +770,83 @@ def submit_ticket(
     alert_id: int,
     action: str,
     notes: str,
+    elapsed_seconds: int = 0,
     db_path: Path | None = None,
 ) -> TicketEvaluation:
-    """Persist a triage decision for an alert and evaluate analyst accuracy."""
-    with get_connection(db_path) as conn:
-        alert_row = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
-        if not alert_row:
+    with get_session(db_path) as session:
+        alert = session.execute(
+            select(AlertModel)
+            .options(joinedload(AlertModel.ticket), joinedload(AlertModel.ioc_lookups))
+            .where(AlertModel.id == alert_id)
+        ).unique().scalar_one_or_none()
+        if alert is None:
             raise LookupError(f"Alert {alert_id} not found.")
 
-        existing = conn.execute("SELECT id FROM tickets WHERE alert_id = ?", (alert_id,)).fetchone()
-        if existing:
+        if alert.ticket is not None:
             raise FileExistsError(f"Alert {alert_id} has already been triaged.")
 
-        is_fp = bool(alert_row["is_false_positive"])
-        is_correct, recommended = evaluate_triage(alert_row["event_type"], is_fp, action)
-        status = "Open" if action == "Escalate" else "Closed"
-        ticket_id = str(uuid.uuid4())
-        time_handled = utc_now_str()
-
-        conn.execute(
-            """
-            INSERT INTO tickets (
-                id, alert_id, action, notes, status, time_handled, correct, recommended_actions
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                ticket_id,
-                alert_id,
-                action,
-                notes,
-                status,
-                time_handled,
-                1 if is_correct else 0,
-                json.dumps(recommended),
-            ),
+        is_fp = bool(alert.is_false_positive)
+        is_correct, recommended = evaluate_triage(alert.event_type, is_fp, action)
+        workbench = build_investigation_workbench(alert.to_dict())
+        note_score, checks, example_note = evaluate_notes_rubric(
+            alert=alert.to_dict(),
+            notes=notes,
+            action=action,
+            looked_up_ioc_count=len(alert.ioc_lookups),
+            total_ioc_count=len(workbench.observables),
         )
 
-        joined = conn.execute(
-            """
-            SELECT t.*, a.timestamp, a.event_type, a.severity, a.source_ip,
-                   a.destination_ip, a.username, a.asset, a.location,
-                   a.detection_tool, a.mitre_id, a.raw_log, a.rationale
-            FROM tickets t
-            JOIN alerts a ON a.id = t.alert_id
-            WHERE t.id = ?
-            """,
-            (ticket_id,),
-        ).fetchone()
+        status = "Open" if action == "Escalate" else "Closed"
+        ticket = TicketModel(
+            id=str(uuid.uuid4()),
+            alert_id=alert_id,
+            action=action,
+            notes=notes,
+            status=status,
+            time_handled=utc_now_str(),
+            correct=is_correct,
+            recommended_actions=json.dumps(recommended),
+            note_score=note_score,
+            rubric_json=json.dumps([c.model_dump() for c in checks]),
+            elapsed_seconds=max(0, int(elapsed_seconds or 0)),
+        )
+        session.add(ticket)
+        session.flush()
 
-    ticket = _row_to_ticket_record(joined)
+        record = _ticket_to_record(ticket, alert)
+        rationale = alert.rationale or ""
+
     return TicketEvaluation(
-        ticket=ticket,
+        ticket=record,
         correct=is_correct,
         recommended_actions=recommended,
-        rationale=alert_row["rationale"] or "",
+        rationale=rationale,
+        note_score=note_score,
+        rubric_checks=checks,
+        example_note=example_note,
     )
 
 
+def delete_ticket(ticket_id: str, db_path: Path | None = None) -> None:
+    """Reopen an alert by removing its submitted ticket."""
+    with get_session(db_path) as session:
+        ticket = session.get(TicketModel, ticket_id)
+        if ticket is None:
+            raise LookupError(f"Ticket {ticket_id} not found.")
+        session.delete(ticket)
+
+
 def list_tickets(db_path: Path | None = None) -> list[TicketRecord]:
-    """Return all submitted tickets ordered newest-first."""
-    with get_connection(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT t.*, a.timestamp, a.event_type, a.severity, a.source_ip,
-                   a.destination_ip, a.username, a.asset, a.location,
-                   a.detection_tool, a.mitre_id, a.raw_log, a.rationale
-            FROM tickets t
-            JOIN alerts a ON a.id = t.alert_id
-            ORDER BY t.time_handled DESC, t.rowid DESC
-            """
-        ).fetchall()
-        return [_row_to_ticket_record(r) for r in rows]
+    with get_session(db_path) as session:
+        rows = session.execute(
+            select(TicketModel, AlertModel)
+            .join(AlertModel, AlertModel.id == TicketModel.alert_id)
+            .order_by(TicketModel.time_handled.desc(), TicketModel.id.desc())
+        ).all()
+        return [_ticket_to_record(ticket, alert) for ticket, alert in rows]
 
 
 def export_tickets_csv(db_path: Path | None = None) -> str:
-    """Serialize all tickets as CSV text."""
     tickets = list_tickets(db_path)
     output = io.StringIO()
     fieldnames = [
@@ -631,6 +858,8 @@ def export_tickets_csv(db_path: Path | None = None) -> str:
         "action",
         "status",
         "correct",
+        "note_score",
+        "elapsed_seconds",
         "recommended_actions",
         "notes",
         "time_handled",
@@ -656,6 +885,8 @@ def export_tickets_csv(db_path: Path | None = None) -> str:
                 "action": t.action,
                 "status": t.status,
                 "correct": t.correct,
+                "note_score": t.note_score,
+                "elapsed_seconds": t.elapsed_seconds,
                 "recommended_actions": "; ".join(t.recommended_actions),
                 "notes": t.notes,
                 "time_handled": t.time_handled,
@@ -673,41 +904,52 @@ def export_tickets_csv(db_path: Path | None = None) -> str:
 
 
 def get_analytics(db_path: Path | None = None) -> AnalyticsSummary:
-    """Compute persistent shift progress and accuracy breakdowns."""
-    with get_connection(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT a.severity, a.event_type, t.action, t.correct
-            FROM alerts a
-            LEFT JOIN tickets t ON t.alert_id = a.id
-            """
-        ).fetchall()
+    with get_session(db_path) as session:
+        rows = session.execute(
+            select(
+                AlertModel.severity,
+                AlertModel.event_type,
+                TicketModel.action,
+                TicketModel.correct,
+                TicketModel.note_score,
+                TicketModel.elapsed_seconds,
+            ).outerjoin(TicketModel, TicketModel.alert_id == AlertModel.id)
+        ).all()
+        ioc_lookups_count = session.scalar(select(func.count(IOCLookupModel.id))) or 0
+        total_logs_count = session.scalar(select(func.count(SensorLogModel.id))) or 0
 
     total_alerts = len(rows)
-    triaged_rows = [r for r in rows if r["action"] is not None]
+    triaged_rows = [r for r in rows if r.action is not None]
     triaged_count = len(triaged_rows)
-    correct_tickets = sum(1 for r in triaged_rows if r["correct"])
+    correct_tickets = sum(1 for r in triaged_rows if r.correct)
     accuracy_pct = round((correct_tickets / triaged_count * 100), 1) if triaged_count else 0.0
+    avg_note_score = (
+        round(sum(int(r.note_score or 0) for r in triaged_rows) / triaged_count, 1)
+        if triaged_count
+        else 0.0
+    )
+    timed_rows = [int(r.elapsed_seconds or 0) for r in triaged_rows if int(r.elapsed_seconds or 0) > 0]
+    avg_elapsed_seconds = round(sum(timed_rows) / len(timed_rows), 1) if timed_rows else 0.0
 
     sev_order = ["Critical", "High", "Medium", "Low"]
     sev_stats: dict[str, dict[str, int]] = {s: {"total": 0, "triaged": 0, "correct": 0} for s in sev_order}
     event_stats: dict[str, dict[str, int]] = {}
 
     for r in rows:
-        sev = r["severity"]
+        sev = r.severity
         if sev not in sev_stats:
             sev_stats[sev] = {"total": 0, "triaged": 0, "correct": 0}
         sev_stats[sev]["total"] += 1
 
-        evt = r["event_type"]
+        evt = r.event_type
         if evt not in event_stats:
             event_stats[evt] = {"total": 0, "triaged": 0, "correct": 0}
         event_stats[evt]["total"] += 1
 
-        if r["action"] is not None:
+        if r.action is not None:
             sev_stats[sev]["triaged"] += 1
             event_stats[evt]["triaged"] += 1
-            if r["correct"]:
+            if r.correct:
                 sev_stats[sev]["correct"] += 1
                 event_stats[evt]["correct"] += 1
 
@@ -741,9 +983,13 @@ def get_analytics(db_path: Path | None = None) -> AnalyticsSummary:
         total_tickets=triaged_count,
         correct_tickets=correct_tickets,
         accuracy_pct=accuracy_pct,
-        escalated_count=sum(1 for r in triaged_rows if r["action"] == "Escalate"),
-        closed_fp_count=sum(1 for r in triaged_rows if r["action"] == "Close as False Positive"),
-        more_info_count=sum(1 for r in triaged_rows if r["action"] == "Request More Info"),
+        escalated_count=sum(1 for r in triaged_rows if r.action == "Escalate"),
+        closed_fp_count=sum(1 for r in triaged_rows if r.action == "Close as False Positive"),
+        more_info_count=sum(1 for r in triaged_rows if r.action == "Request More Info"),
+        ioc_lookups_count=int(ioc_lookups_count),
+        avg_note_score=avg_note_score,
+        avg_elapsed_seconds=avg_elapsed_seconds,
+        total_logs_count=int(total_logs_count),
         by_severity=by_severity,
         by_event_type=by_event_type,
     )
@@ -754,17 +1000,18 @@ def reset_shift(
     db_path: Path | None = None,
     seed_csv_path: Path | None = None,
 ) -> dict[str, int]:
-    """Reset ticket progress and optionally remove custom alerts."""
     init_db(db_path)
-    with get_connection(db_path) as conn:
-        deleted_tickets = conn.execute("DELETE FROM tickets").rowcount
+    with get_session(db_path) as session:
+        deleted_lookups = session.execute(delete(IOCLookupModel)).rowcount or 0
+        deleted_tickets = session.execute(delete(TicketModel)).rowcount or 0
         deleted_custom = 0
         if include_custom_alerts:
-            deleted_custom = conn.execute("DELETE FROM alerts WHERE is_custom = 1").rowcount
+            deleted_custom = session.execute(delete(AlertModel).where(AlertModel.is_custom.is_(True))).rowcount or 0
 
     seeded = seed_alerts_if_empty(db_path=db_path, seed_csv_path=seed_csv_path)
     return {
         "deleted_tickets": deleted_tickets,
+        "deleted_ioc_lookups": deleted_lookups,
         "deleted_custom_alerts": deleted_custom,
         "seeded_alerts": seeded,
     }

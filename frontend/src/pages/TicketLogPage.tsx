@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Download, Search } from "lucide-react";
+import { Download, RotateCcw, Search } from "lucide-react";
 import { api } from "../api/client";
 import { SeverityBadge } from "../components/SeverityBadge";
 import type { TicketRecord } from "../types/soc";
@@ -12,12 +12,23 @@ export function TicketLogPage() {
   const [search, setSearch] = useState("");
   const [resultFilter, setResultFilter] = useState<"all" | "correct" | "incorrect">("all");
 
-  useEffect(() => {
+  const loadTickets = () => {
+    setLoading(true);
     api
       .listTickets()
       .then(setTickets)
       .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    loadTickets();
   }, []);
+
+  const handleReopen = async (ticketId: string) => {
+    await api.reopenTicket(ticketId);
+    window.dispatchEvent(new Event("soc-shift-updated"));
+    loadTickets();
+  };
 
   const filtered = useMemo(() => {
     return tickets.filter((t) => {
@@ -36,20 +47,20 @@ export function TicketLogPage() {
     <div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Ticket Log & Case Audit</h1>
+          <h1 className="page-title">Tickets</h1>
           <p className="page-subtitle">
-            Review past analyst decisions, rationale debriefs, and export shift history.
+            Review past decisions, handoff note scores, reopen cases to practice again, or export CSV.
           </p>
         </div>
 
-        <a className="btn btn-cyan" href="/api/tickets/export" download="soc_l1_tickets.csv">
-          <Download size={15} /> Export CSV
+        <a className="btn btn-secondary btn-sm" href="/api/tickets/export" download="soc_l1_tickets.csv">
+          <Download size={14} /> Export CSV
         </a>
       </div>
 
       <div className="toolbar">
         <div className="search-box">
-          <Search size={16} color="#6c7996" />
+          <Search size={15} color="#6e7687" />
           <input
             type="search"
             placeholder="Filter by event type, notes, IP, asset, or user..."
@@ -63,16 +74,16 @@ export function TicketLogPage() {
           value={resultFilter}
           onChange={(e) => setResultFilter(e.target.value as "all" | "correct" | "incorrect")}
         >
-          <option value="all">All Results</option>
-          <option value="correct">Correct Only</option>
-          <option value="incorrect">Needs Review</option>
+          <option value="all">All results</option>
+          <option value="correct">Correct only</option>
+          <option value="incorrect">Needs review</option>
         </select>
       </div>
 
       {loading ? (
-        <div className="panel">Loading ticket history...</div>
+        <div className="panel muted">Loading ticket history…</div>
       ) : filtered.length === 0 ? (
-        <div className="panel">No tickets recorded yet. Triage an incident from the War Room first.</div>
+        <div className="panel muted">No tickets recorded yet. Triage an alert from the Queue first.</div>
       ) : (
         <div className="table-wrap">
           <table>
@@ -80,17 +91,18 @@ export function TicketLogPage() {
               <tr>
                 <th>Handled (UTC)</th>
                 <th>Severity</th>
-                <th>Event Type</th>
+                <th>Event</th>
                 <th>Action</th>
-                <th>Outcome</th>
-                <th>Notes & Debrief</th>
-                <th>Case</th>
+                <th>Result</th>
+                <th>Notes score</th>
+                <th>Notes &amp; debrief</th>
+                <th style={{ textAlign: "right" }}>Case</th>
               </tr>
             </thead>
             <tbody>
               {filtered.map((t) => (
                 <tr key={t.id}>
-                  <td className="mono" style={{ whiteSpace: "nowrap", fontSize: "0.8rem" }}>
+                  <td className="mono dim" style={{ whiteSpace: "nowrap", fontSize: "0.76rem" }}>
                     {t.time_handled}
                   </td>
                   <td>
@@ -98,8 +110,8 @@ export function TicketLogPage() {
                   </td>
                   <td>
                     <strong>{t.event_type}</strong>
-                    <div className="mono" style={{ fontSize: "0.76rem", color: "var(--text-muted)" }}>
-                      {t.source_ip} {t.asset ? `• ${t.asset}` : ""}
+                    <div className="mono dim" style={{ fontSize: "0.74rem" }}>
+                      {t.source_ip} {t.asset ? `· ${t.asset}` : ""}
                     </div>
                   </td>
                   <td>
@@ -112,18 +124,30 @@ export function TicketLogPage() {
                       <span className="badge badge-high">Review</span>
                     )}
                   </td>
-                  <td style={{ maxWidth: "420px" }}>
-                    <div>{t.notes}</div>
+                  <td className="mono tabular" style={{ whiteSpace: "nowrap" }}>
+                    {t.note_score}/100
+                  </td>
+                  <td style={{ maxWidth: "380px" }}>
+                    <div style={{ fontSize: "0.82rem" }}>{t.notes}</div>
                     {t.rationale && (
-                      <div style={{ fontSize: "0.78rem", color: "var(--text-secondary)", marginTop: "0.3rem" }}>
+                      <div className="dim" style={{ fontSize: "0.75rem", marginTop: "0.28rem" }}>
                         <b>Debrief:</b> {t.rationale}
                       </div>
                     )}
                   </td>
-                  <td>
+                  <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                     <button
                       type="button"
-                      className="btn btn-ghost"
+                      className="btn btn-ghost btn-sm"
+                      title="Reopen alert"
+                      onClick={() => handleReopen(t.id)}
+                    >
+                      <RotateCcw size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ marginLeft: "0.25rem" }}
                       onClick={() => navigate(`/investigate/${t.alert_id}`)}
                     >
                       Inspect

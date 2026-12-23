@@ -29,6 +29,7 @@ export interface ThreatIntelReport {
   confidence_score: string;
   summary: string;
   details: Record<string, string>;
+  looked_up_at?: string | null;
 }
 
 export interface AssetContext {
@@ -74,6 +75,40 @@ export interface InvestigationWorkbench {
   identity_context: IdentityContext;
   change_context: ChangeContext;
   timeline: TimelineEvent[];
+  encoded_command: string;
+  raw_email_headers: string;
+}
+
+export interface RubricCheck {
+  criterion: string;
+  passed: boolean;
+  weight: number;
+  tip: string;
+}
+
+export interface CampaignSibling {
+  id: number;
+  event_type: string;
+  severity: string;
+  campaign_stage: number;
+  timestamp: string;
+  asset: string;
+  triaged: boolean;
+}
+
+export interface SensorLogRecord {
+  id: number;
+  alert_id: number | null;
+  timestamp: string;
+  source: string;
+  event_id: string;
+  level: string;
+  host: string;
+  username: string;
+  src_ip: string;
+  dst_ip: string;
+  message: string;
+  raw_event: string;
 }
 
 export interface AlertPublic {
@@ -91,6 +126,9 @@ export interface AlertPublic {
   raw_log: string;
   mitre_id: string;
   mitre_tactic: string;
+  campaign_id: string;
+  campaign_name: string;
+  campaign_stage: number;
   is_custom: boolean;
   triaged: boolean;
 }
@@ -105,6 +143,9 @@ export interface TicketRecord {
   correct: boolean;
   recommended_actions: string[];
   rationale: string;
+  note_score: number;
+  rubric_checks: RubricCheck[];
+  elapsed_seconds: number;
   timestamp: string;
   event_type: string;
   severity: string;
@@ -121,6 +162,9 @@ export interface TicketRecord {
 export interface AlertDetail extends AlertPublic {
   playbook: SOPPlaybook;
   workbench: InvestigationWorkbench;
+  saved_lookups: ThreatIntelReport[];
+  related_logs: SensorLogRecord[];
+  campaign_siblings: CampaignSibling[];
   ticket: TicketRecord | null;
 }
 
@@ -129,6 +173,9 @@ export interface TicketEvaluation {
   correct: boolean;
   recommended_actions: string[];
   rationale: string;
+  note_score: number;
+  rubric_checks: RubricCheck[];
+  example_note: string;
 }
 
 export interface BreakdownItem {
@@ -149,6 +196,10 @@ export interface AnalyticsSummary {
   escalated_count: number;
   closed_fp_count: number;
   more_info_count: number;
+  ioc_lookups_count?: number;
+  avg_note_score?: number;
+  avg_elapsed_seconds?: number;
+  total_logs_count?: number;
   by_severity: BreakdownItem[];
   by_event_type: BreakdownItem[];
 }

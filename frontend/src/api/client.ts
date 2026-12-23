@@ -4,6 +4,7 @@ import type {
   AlertImportResult,
   AlertPublic,
   AnalyticsSummary,
+  SensorLogRecord,
   ThreatIntelReport,
   TicketEvaluation,
   TicketRecord,
@@ -26,6 +27,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(message);
   }
+  if (response.status === 204) {
+    return undefined as T;
+  }
   return response.json() as Promise<T>;
 }
 
@@ -35,6 +39,7 @@ export const api = {
     status?: "all" | "open" | "triaged";
     search?: string;
     detection_tool?: string;
+    campaign_id?: string;
   }): Promise<AlertPublic[]> {
     const query = new URLSearchParams();
     if (params?.severity && params.severity !== "All") {
@@ -49,6 +54,9 @@ export const api = {
     if (params?.detection_tool && params.detection_tool !== "All") {
       query.set("detection_tool", params.detection_tool);
     }
+    if (params?.campaign_id && params.campaign_id !== "All") {
+      query.set("campaign_id", params.campaign_id);
+    }
     const qs = query.toString();
     return request<AlertPublic[]>(`/api/alerts${qs ? `?${qs}` : ""}`);
   },
@@ -57,12 +65,26 @@ export const api = {
     return request<AlertDetail>(`/api/alerts/${alertId}`);
   },
 
+  deleteCustomAlert(alertId: number): Promise<void> {
+    return request<void>(`/api/alerts/${alertId}`, { method: "DELETE" });
+  },
+
   lookupIoc(alertId: number, iocId: string): Promise<ThreatIntelReport> {
     return request<ThreatIntelReport>(`/api/alerts/${alertId}/lookup`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ioc_id: iocId }),
     });
+  },
+
+  listLogs(params?: { q?: string; source?: string; level?: string; limit?: number }): Promise<SensorLogRecord[]> {
+    const query = new URLSearchParams();
+    if (params?.q?.trim()) query.set("q", params.q.trim());
+    if (params?.source && params.source !== "All") query.set("source", params.source);
+    if (params?.level && params.level !== "All") query.set("level", params.level);
+    if (params?.limit) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    return request<SensorLogRecord[]>(`/api/logs${qs ? `?${qs}` : ""}`);
   },
 
   createAlert(payload: AlertCreatePayload): Promise<AlertPublic> {
@@ -86,12 +108,17 @@ export const api = {
     alert_id: number;
     action: TriageAction;
     notes: string;
+    elapsed_seconds?: number;
   }): Promise<TicketEvaluation> {
     return request<TicketEvaluation>("/api/tickets", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+  },
+
+  reopenTicket(ticketId: string): Promise<void> {
+    return request<void>(`/api/tickets/${ticketId}`, { method: "DELETE" });
   },
 
   listTickets(): Promise<TicketRecord[]> {

@@ -1,4 +1,4 @@
-"""Pydantic schemas for SOC-L1 SimLab v2.0 API."""
+"""Pydantic schemas for SOC-L1 SimLab v3.0 API."""
 
 from typing import Literal
 from pydantic import BaseModel, Field, field_validator
@@ -35,6 +35,7 @@ class ThreatIntelReport(BaseModel):
     confidence_score: str
     summary: str
     details: dict[str, str]
+    looked_up_at: str | None = None
 
 
 class IOCLookupRequest(BaseModel):
@@ -84,6 +85,40 @@ class InvestigationWorkbench(BaseModel):
     identity_context: IdentityContext
     change_context: ChangeContext
     timeline: list[TimelineEvent]
+    encoded_command: str = ""
+    raw_email_headers: str = ""
+
+
+class RubricCheck(BaseModel):
+    criterion: str
+    passed: bool
+    weight: int
+    tip: str
+
+
+class CampaignSibling(BaseModel):
+    id: int
+    event_type: str
+    severity: str
+    campaign_stage: int
+    timestamp: str
+    asset: str
+    triaged: bool
+
+
+class SensorLogRecord(BaseModel):
+    id: int
+    alert_id: int | None = None
+    timestamp: str
+    source: str
+    event_id: str
+    level: str
+    host: str
+    username: str
+    src_ip: str
+    dst_ip: str
+    message: str
+    raw_event: str
 
 
 class TicketRecord(BaseModel):
@@ -96,6 +131,9 @@ class TicketRecord(BaseModel):
     correct: bool
     recommended_actions: list[str]
     rationale: str = ""
+    note_score: int = 0
+    rubric_checks: list[RubricCheck] = Field(default_factory=list)
+    elapsed_seconds: int = 0
     # Joined alert context for Ticket Log
     timestamp: str = ""
     event_type: str = ""
@@ -127,6 +165,9 @@ class AlertPublic(BaseModel):
     raw_log: str = ""
     mitre_id: str = ""
     mitre_tactic: str = ""
+    campaign_id: str = ""
+    campaign_name: str = ""
+    campaign_stage: int = 0
     is_custom: bool = False
     triaged: bool = False
 
@@ -134,6 +175,9 @@ class AlertPublic(BaseModel):
 class AlertDetail(AlertPublic):
     playbook: SOPPlaybook
     workbench: InvestigationWorkbench
+    saved_lookups: list[ThreatIntelReport] = Field(default_factory=list)
+    related_logs: list[SensorLogRecord] = Field(default_factory=list)
+    campaign_siblings: list[CampaignSibling] = Field(default_factory=list)
     ticket: TicketRecord | None = None
 
 
@@ -153,6 +197,9 @@ class AlertCreate(BaseModel):
     mitre_id: str = ""
     mitre_tactic: str = ""
     rationale: str = ""
+    campaign_id: str = ""
+    campaign_name: str = ""
+    campaign_stage: int = 0
 
 
 class AlertImportResult(BaseModel):
@@ -166,6 +213,7 @@ class TicketSubmit(BaseModel):
     alert_id: int
     action: TriageAction
     notes: str
+    elapsed_seconds: int = Field(default=0, ge=0, le=86400)
 
     @field_validator("notes")
     @classmethod
@@ -181,6 +229,9 @@ class TicketEvaluation(BaseModel):
     correct: bool
     recommended_actions: list[str]
     rationale: str
+    note_score: int = 0
+    rubric_checks: list[RubricCheck] = Field(default_factory=list)
+    example_note: str = ""
 
 
 class BreakdownItem(BaseModel):
@@ -201,6 +252,10 @@ class AnalyticsSummary(BaseModel):
     escalated_count: int
     closed_fp_count: int
     more_info_count: int
+    ioc_lookups_count: int = 0
+    avg_note_score: float = 0.0
+    avg_elapsed_seconds: float = 0.0
+    total_logs_count: int = 0
     by_severity: list[BreakdownItem]
     by_event_type: list[BreakdownItem]
 
